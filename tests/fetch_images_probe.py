@@ -4,7 +4,7 @@
 # dependencies = ["pillow>=10", "requests>=2.31"]
 # ///
 """
-C7／C15 驗收 — 圖片管線（規格 `.ai-review/plan.md` §10）
+C7／C15／C27–C29 驗收 — 圖片管線（規格 `.ai-review/plan.md` §10）
 
     uv run tests/fetch_images_probe.py
 
@@ -25,6 +25,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from PIL import Image
@@ -52,6 +53,24 @@ def png_bytes(size=(80, 60), color=(200, 30, 30)) -> bytes:
 
 # ── 受控 HTTP 端點：記錄每個路徑的請求次數 ─────────────────────────
 HITS: dict[str, int] = {}
+GET_HITS: dict[str, int] = {}
+
+# D41 的序列端點：`/seq/<HEAD 長度>/<第1次>-<第2次>-<第3次>/<名稱>`
+#   HEAD 長度：整數，或 `nohead`（HEAD 回 405）、`nolen`（不給 Content-Length）
+#   每次 GET 的行為：
+#     trunc 宣告長度後只送 1,000 bytes 就斷線 → IncompleteRead（ChunkedEncodingError，2026-11 實測型態）
+#     drop  不回應直接斷線 → ConnectionError（連線未建立）
+#     slow  睡過 FI.TIMEOUT → Timeout
+#     500／zero／corrupt／ok
+# `/flip/<名稱>`：行為由 FLIP 全域決定（'trunc' 或 'ok'），用來模擬「延後 → 補抓成功」
+FLIP = {"mode": "trunc"}
+SLOW_S = 1.0
+BIG = 8 * 1024 * 1024
+
+
+def _seq_parts(path: str):
+    _, _, length, plan, _name = path.split("/", 4)
+    return length, plan.split("-")
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -67,8 +86,58 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return png_bytes(size=(200, 200), color=(10, 90, 200))
         return png_bytes()
 
+    def _head_seq(self, length: str) -> None:
+        if length == "nohead":
+            self.send_response(405)
+            self.end_headers()
+            return
+        self.send_response(200)
+        if length != "nolen":
+            self.send_header("Content-Length", length)
+        self.end_headers()
+
+    def _get_behave(self, kind: str, declared: int) -> None:
+        if kind == "trunc":
+            self.send_response(200)
+            self.send_header("Content-Length", str(max(declared, 2000)))
+            self.end_headers()
+            self.wfile.write(b"\0" * 1000)
+            self.wfile.flush()
+            self.close_connection = True
+        elif kind == "drop":
+            self.close_connection = True          # 什麼都不送就斷線
+        elif kind == "slow":
+            time.sleep(SLOW_S)
+            self.close_connection = True
+        elif kind == "500":
+            self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif kind == "zero":
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif kind == "corrupt":
+            body = png_bytes()[:40]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:  # ok
+            body = png_bytes()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
     def do_HEAD(self):  # noqa: N802
         HITS[self.path] = HITS.get(self.path, 0) + 1
+        if self.path.startswith("/seq/"):
+            self._head_seq(_seq_parts(self.path)[0])
+            return
+        if self.path.startswith("/flip/"):
+            self._head_seq(str(BIG) if FLIP["mode"] == "trunc" else str(len(png_bytes())))
+            return
         if self.path.startswith("/nohead"):
             self.send_response(405)
             self.end_headers()
@@ -84,6 +153,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         HITS[self.path] = HITS.get(self.path, 0) + 1
+        GET_HITS[self.path] = GET_HITS.get(self.path, 0) + 1
+        if self.path.startswith("/seq/"):
+            length, plan = _seq_parts(self.path)
+            n = GET_HITS[self.path] - 1
+            declared = int(length) if length.isdigit() else BIG
+            self._get_behave(plan[min(n, len(plan) - 1)], declared)
+            return
+        if self.path.startswith("/flip/"):
+            self._get_behave(FLIP["mode"], BIG)
+            return
         if self.path.startswith("/zero"):
             # 來源實測行為：不存在的圖回 HTTP 200 + 0 bytes，不是 404
             self.send_response(200)
@@ -107,8 +186,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
+class _Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def serve():
-    srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+    srv = _Server(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
@@ -296,6 +380,182 @@ def main() -> int:
     check(len(flat) == len(set(flat)) == 97, "C15: 四批未涵蓋全集或有重疊")
     check(slice_batch(2, 4) == batches[1], "C15: 同一批兩次切片結果不同（重跑會抓到不同的圖）")
 
+    # ════ D41 大圖延後（C27／C28／C29 的管線端）══════════════════════
+    FI.TIMEOUT = 0.4            # slow 端點睡 1 秒 → 必定逾時；正常回應都在毫秒級
+
+    def seq(length, plan, name):
+        return f"{base}/seq/{length}/{plan}/{name}"
+
+    def run_process(src, defer=True):
+        GET_HITS.clear()
+        with tempfile.TemporaryDirectory() as td:
+            saved = FI.ROOT
+            FI.ROOT = Path(td)
+            (Path(td) / "data" / "img").mkdir(parents=True)
+            try:
+                return FI.process({"file": "img/p-0.webp", "src": src, "sha256": None}, False, defer)
+            finally:
+                FI.ROOT = saved
+
+    # C27a：三種允許例外各一組成功案例
+    for plan, label in (("trunc-trunc-trunc", "ChunkedEncodingError"),
+                        ("drop-drop-drop", "ConnectionError"),
+                        ("slow-slow-slow", "Timeout")):
+        _f, got, err, dfr = run_process(seq(BIG, plan, f"a-{plan}"))
+        check(dfr is not None and err is None and got is None,
+              f"C27a: {label}×3、8 MiB 應延後（err={err}）")
+        if dfr:
+            check(len(dfr["attempts"]) == FI.RETRIES and all(a["kind"] == "interrupt" for a in dfr["attempts"]),
+                  f"C27a: {label} 的逐次紀錄不完整：{dfr['attempts']}")
+            check(dfr["content_length"] == BIG, f"C27a: content_length 應為 HEAD 值 {BIG}")
+    _f, _g, _e, dfr = run_process(seq(BIG, "trunc-trunc-trunc", "a-read"))
+    check(dfr is not None and all(a["bytes_read"] == 1000 for a in dfr["attempts"]),
+          f"C27g: IncompleteRead 的已讀 bytes 應為實際收到的 1000（{dfr and dfr['attempts']}）")
+    _f, _g, _e, dfr = run_process(seq(BIG, "drop-drop-drop", "a-null"))
+    check(dfr is not None and all(a["bytes_read"] is None for a in dfr["attempts"]),
+          "C27g: 連線未建立時 bytes_read 必須是 None，不得填 0")
+
+    # C27b：精確邊界
+    _f, _g, err, dfr = run_process(seq(BIG - 1, "trunc-trunc-trunc", "b-under"))
+    check(dfr is None and err and "小於延後門檻" in err, f"C27b: 8,388,607 bytes 應中止（{err}）")
+    _f, _g, err, dfr = run_process(seq(BIG, "trunc-trunc-trunc", "b-eq"))
+    check(dfr is not None, "C27b: 剛好 8,388,608 bytes 應延後")
+    _f, _g, err, dfr = run_process(seq(FI.MAX_DOWNLOAD_BYTES + 1, "trunc-trunc-trunc", "b-over"))
+    check(dfr is None and err and "超出上限" in err, f"C27b: HEAD > 64 MiB 即使三次皆中斷也應中止（{err}）")
+
+    # C27c：HEAD 問不出長度
+    for length in ("nohead", "nolen"):
+        _f, _g, err, dfr = run_process(seq(length, "trunc-trunc-trunc", f"c-{length}"))
+        check(dfr is None and err and "問不出" in err, f"C27c: HEAD {length} 應中止（{err}）")
+
+    # C27d：混合重試歷程——只看最後一次例外的實作會讓這三組被延後
+    for plan in ("500-500-slow", "slow-zero-slow", "slow-slow-corrupt", "trunc-500-trunc"):
+        _f, _g, err, dfr = run_process(seq(BIG, plan, f"d-{plan}"))
+        check(dfr is None and err, f"C27d: 混合歷程 {plan} 應中止，實際被延後")
+
+    # C27d'：classify() 本身的裁決（process() 另有一道「三次皆中斷才問 HEAD」，
+    # 只從 process() 測的話，classify 被改成「只看最後一次」也不會轉紅——變異 M1 存活過）
+    I = {"kind": "interrupt", "error": "x", "bytes_read": 1, "elapsed_s": 0.1}
+    F = {"kind": "fatal", "error": "HTTP 500", "bytes_read": 0, "elapsed_s": 0.1}
+    check(FI.classify([I, I, I], BIG, True) is None, "C27d': 三次皆中斷＋8 MiB＋旗標應可延後")
+    for hist in ([F, F, I], [I, F, I], [F, I, I], [I, I, F]):
+        check(FI.classify(hist, BIG, True) is not None,
+              f"C27d': 混合歷程 {[h['kind'] for h in hist]} 在 HEAD 合法時仍須不可延後")
+    check(FI.classify([], BIG, True) is not None, "C27d': 沒有任何嘗試紀錄不得視為可延後")
+    check("超出上限" in (FI.classify([I, I, I], FI.MAX_DOWNLOAD_BYTES + 1, True) or ""), "C27d': 超限優先")
+    check("問不出" in (FI.classify([I, I, I], None, True) or ""), "C27d': HEAD 未知")
+    check("--defer-large" in (FI.classify([I, I, I], BIG, False) or ""), "C27d': 未帶旗標")
+
+    # C27e：未帶 --defer-large
+    _f, _g, err, dfr = run_process(seq(BIG, "trunc-trunc-trunc", "e-noflag"), defer=False)
+    check(dfr is None and err and "--defer-large" in err, f"C27e: 未帶旗標應中止（{err}）")
+
+    # ── 以下驅動 main()：manifest 是否回寫、完整性、上限 ──────────────
+    def workspace(td, items):
+        ws = Path(td)
+        (ws / "data" / "img").mkdir(parents=True, exist_ok=True)
+        m = ws / "data" / "appearance.json.staging"
+        m.write_text(json.dumps({"meta": {"schema": 1, "count": len(items), "images_bytes": None},
+                                 "items": items}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        return ws, m
+
+    def run_main(ws, argv):
+        saved = (FI.ROOT, FI.IMG_DIR, sys.argv)
+        FI.ROOT, FI.IMG_DIR = ws, ws / "data" / "img"
+        sys.argv = ["fetch-images.py", *argv]
+        GET_HITS.clear()
+        try:
+            return FI.main()
+        finally:
+            FI.ROOT, FI.IMG_DIR, sys.argv = saved
+
+    def img(key, n, src, **kw):
+        return {"file": f"img/{key}-{n}.webp", "src": src, "sha256": None, "src_bytes": None, **kw}
+
+    # C27f：同批混合（正常＋可延後＋不可延後）→ 整批中止、manifest 不回寫
+    with tempfile.TemporaryDirectory() as td:
+        ws, m = workspace(td, [
+            {"id": "X", "imgs": [img("x", 0, f"{base}/ok-f1"), img("x", 1, seq(BIG, "trunc-trunc-trunc", "f-big"))]},
+            {"id": "Y", "imgs": [img("y", 0, seq(BIG, "500-500-500", "f-500"))]},
+        ])
+        before = m.read_bytes()
+        rc = run_main(ws, ["--defer-large", "--workers", "1"])
+        check(rc == 1 and m.read_bytes() == before, f"C27f: 同批含不可延後失敗應整批中止且不回寫（rc={rc}）")
+
+    # C27g：成功延後時，記錄與圖項逐一保留；報告內容正確
+    with tempfile.TemporaryDirectory() as td:
+        items = [
+            {"id": "X", "imgs": [img("x", 0, f"{base}/ok-g1"), img("x", 1, seq(BIG, "trunc-trunc-trunc", "g-big"))]},
+            {"id": "Y", "imgs": [img("y", 0, f"{base}/ok-g2")]},
+            {"id": "Z", "imgs": [img("z", 0, seq(BIG, "drop-drop-drop", "g-drop")), img("z", 1, f"{base}/ok-g3")]},
+        ]
+        ws, m = workspace(td, items)
+        rep_path = ws / "report.json"
+        rc = run_main(ws, ["--defer-large", "--workers", "1", "--report", str(rep_path)])
+        out = json.loads(m.read_text(encoding="utf-8"))
+        check(rc == 0, f"C27g: 只有可延後失敗時應成功（rc={rc}）")
+        check([it["id"] for it in out["items"]] == ["X", "Y", "Z"], "C27g: 記錄被剔除或重排")
+        check([[g["src"] for g in it["imgs"]] for it in out["items"]]
+              == [[g["src"] for g in it["imgs"]] for it in items], "C27g: 圖項數量或順序被改動")
+        x1, z0 = out["items"][0]["imgs"][1], out["items"][2]["imgs"][0]
+        for g in (x1, z0):
+            check(g.get("deferred") is True and g["sha256"] is None and g["src_bytes"] is None,
+                  f"C27g: 延後圖狀態不符 D41.3：{g}")
+        for g in (out["items"][0]["imgs"][0], out["items"][1]["imgs"][0], out["items"][2]["imgs"][1]):
+            check(FI.is_sha256(g["sha256"]) and g["src_bytes"] and "deferred" not in g,
+                  f"C27g: 正常圖應完整鏡像且無 deferred 欄位：{g}")
+        rp = json.loads(rep_path.read_text(encoding="utf-8"))["deferred"]
+        check({(d["id"], d["src"]) for d in rp} == {("X", x1["src"]), ("Z", z0["src"])},
+              f"C27g: 報告的延後集合不符：{rp}")
+        check(all(d["content_length"] == BIG and len(d["attempts"]) == FI.RETRIES for d in rp),
+              "C27g: 報告缺 HEAD 長度或逐次紀錄")
+
+    # C28：延後上限以整份 manifest 計算
+    def many(td, n, offset=0):
+        return workspace(td, [{"id": f"K{i}", "imgs": [img(f"k{i}", 0, seq(BIG, "trunc-trunc-trunc", f"m-{offset}-{i}"))]}
+                              for i in range(n)])
+
+    with tempfile.TemporaryDirectory() as td:
+        ws, m = many(td, FI.DEFER_MAX)
+        rc = run_main(ws, ["--defer-large", "--workers", "8"])
+        out = json.loads(m.read_text(encoding="utf-8"))
+        check(rc == 0 and sum(g.get("deferred") is True for it in out["items"] for g in it["imgs"]) == FI.DEFER_MAX,
+              f"C28a: 剛好 {FI.DEFER_MAX} 張應成功且全部標為延後（rc={rc}）")
+    with tempfile.TemporaryDirectory() as td:
+        ws, m = many(td, FI.DEFER_MAX + 1, offset=1)
+        before = m.read_bytes()
+        rc = run_main(ws, ["--defer-large", "--workers", "8"])
+        check(rc == 1 and m.read_bytes() == before, f"C28b: {FI.DEFER_MAX + 1} 張應中止且不回寫（rc={rc}）")
+    with tempfile.TemporaryDirectory() as td:
+        # 前幾週沿用 15 張（本次沒處理到）＋本次新延後 6 張 = 21 → 必須中止
+        carried = [{"id": f"C{i}", "imgs": [img(f"c{i}", 0, f"{base}/ok-carry-{i}", deferred=True)]} for i in range(15)]
+        fresh = [{"id": f"N{i}", "imgs": [img(f"n{i}", 0, seq(BIG, "trunc-trunc-trunc", f"c-new-{i}"))]} for i in range(6)]
+        ws, m = workspace(td, fresh + carried)
+        before = m.read_bytes()
+        rc = run_main(ws, ["--defer-large", "--workers", "6", "--limit", "6"])
+        check(rc == 1 and m.read_bytes() == before, f"C28c: 沿用 15＋新延後 6 應以整份計算而中止（rc={rc}）")
+
+    # C29e：生命週期——延後 → 再延後（位元組相同）→ 補抓成功 → 再跑（位元組相同）
+    with tempfile.TemporaryDirectory() as td:
+        ws, m = workspace(td, [{"id": "L", "imgs": [img("l", 0, f"{base}/ok-l0"), img("l", 1, f"{base}/flip/l1")]}])
+        FLIP["mode"] = "trunc"
+        rc1 = run_main(ws, ["--defer-large", "--workers", "1"])
+        b1 = m.read_bytes()
+        rc2 = run_main(ws, ["--defer-large", "--workers", "1"])
+        b2 = m.read_bytes()
+        check(rc1 == 0 and rc2 == 0 and b1 == b2, "C29e: 連續兩週延後，manifest 位元組應相同（冪等）")
+        FLIP["mode"] = "ok"
+        rc3 = run_main(ws, ["--workers", "1"])          # 本機補抓：不帶 --defer-large
+        g = json.loads(m.read_text(encoding="utf-8"))["items"][0]["imgs"][1]
+        check(rc3 == 0 and "deferred" not in g and FI.is_sha256(g["sha256"]) and g["src_bytes"] == len(png_bytes()),
+              f"C29e: 補抓成功後應移除 deferred 並填入實算 sha256／src_bytes：{g}")
+        real = hashlib.sha256((ws / "data" / g["file"]).read_bytes()).hexdigest()
+        check(real == g["sha256"], "C29e: 回填的 sha256 不是落地檔的實算值")
+        b3 = m.read_bytes()
+        rc4 = run_main(ws, ["--workers", "1"])
+        check(rc4 == 0 and m.read_bytes() == b3, "C29e: 補齊後來源未變再跑，位元組應相同")
+        check(not GET_HITS, f"C29e: 補齊後再跑不應再下載（{GET_HITS}）")
+
     srv.shutdown()
 
     if FAILURES:
@@ -303,7 +563,7 @@ def main() -> int:
         for f in FAILURES:
             print(f"    {f}", file=sys.stderr)
         return 1
-    print("✓ C7／C15 全部通過")
+    print("✓ C7／C15／C27–C29 全部通過")
     return 0
 
 

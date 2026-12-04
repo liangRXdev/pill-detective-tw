@@ -1,6 +1,6 @@
 # CLAUDE.md — 藥丸偵探 Pill Detective TW
 
-規格在 `.ai-review/plan.md`（**v1.13，動任何東西前先讀 §5 的 D1.1／D3／D12／D14／D17／D18**）。
+規格在 `.ai-review/plan.md`（**v1.14，動任何東西前先讀 §5 的 D1.1／D3／D12／D14／D17／D18**）。
 兩輪 Codex 覆審報告與判定在同目錄，數字爭議先查 `plan-verdict.md` 的事實查核段。
 
 底下只記「從 code 看不出來、但改錯會出事」的部分。
@@ -71,6 +71,16 @@ grep -o "C[0-9][0-9]*" .ai-review/plan.md | sort -u -V | tail -5
 | 圖檔**不存在時回 HTTP 200 + 0 bytes** | 不是 404。管線不能只看 status |
 | 官方原圖中位 **1.5 MB**、最大 18 MB、`?c=` 無縮圖參數 | 單頁 20 張約 68 MB → 必須鏡像（D10） |
 | `info.fda.gov.tw` TLS 握手失敗 | 逐藥深連結無法驗證 → 不做 |
+| GitHub runner 抓 **≥ 36 MB 的大圖反覆在 10–36 MB 處斷線**（`IncompleteRead`，2026-11-23／11-30），本機完整 | 不是暫時性失敗，重試與續傳都無效 → D41 延後補抓（`--defer-large`），本機補抓步驟寫在待補 issue 內文 |
+
+## D41 延後圖：「哪些 null 可以發布」只有一個定義
+
+`deferred: true` 只允許配 `sha256: null`＋`src_bytes: null`；其他 null 仍是「未完成」。
+`--publish` 與 `verify-data.mjs` 共用 `imgStateError()`（`fetch-appearance.mjs`），**不要在任一邊另寫判斷**。
+前端契約刻意只驗延後標記本身、不驗非延後圖的 sha256——單張壞圖讓全站 fail-closed 違反「最怕漏檢」。
+
+前端取圖一律經 `search.js` 的 `imageView()`：延後判定**先於** sha256，`data/img/` 可能殘留官方換圖前的舊檔，
+請求它就是新資料配舊照片。app.js 不得出現 `imgs[0]`、`imgUrl(`、`.sha256`（ui-smoke E14c 會擋）。
 
 ## 兩個時間欄位分屬兩個檔案，合併就會廢掉冪等
 

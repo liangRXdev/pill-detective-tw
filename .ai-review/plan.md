@@ -1,6 +1,6 @@
-# 藥丸偵探 Pill Detective TW — 台灣藥品外觀搜尋　規劃文件 v1.13
+# 藥丸偵探 Pill Detective TW — 台灣藥品外觀搜尋　規劃文件 v1.14
 
-- 修訂時間：2026-10-28（最新 v1.13；v1.2 依 `plan-verdict-2.md`，v1.3–v1.11 為實作階段裁決，v1.12 為 2026-10 覆審修正，v1.13 為 H1 刻字連寫（D40）。修訂紀錄見 §14）
+- 修訂時間：2026-12-04（最新 v1.14 為大圖延後補抓（D41）；v1.2 依 `plan-verdict-2.md`，v1.3–v1.11 為實作階段裁決，v1.12 為 2026-10 覆審修正，v1.13 為 H1 刻字連寫（D40）。修訂紀錄見 §14）
 - repo：https://github.com/liangRXdev/pill-detective-tw （GitHub Pages 靜態站）
 - 資料源：衛生福利部食品藥物管理署 Open Data「藥品外觀資料集」（opendata infoId=42）
 - 姊妹專案：`TFDA-drug-id-quiz`（藥品辨識王，同一資料源，已上線）
@@ -23,6 +23,7 @@
 | D6 | 詞彙快照鎖 | D14 | 圖片內容新鮮度與例外清單 |
 | D7 | 標註一/二不得標為正反面 | D15 | canonical 不持久化搜尋衍生欄 |
 | D8 | 特殊劑型／氣味的處置 | D16 | 前端載入 fail-closed |
+| D41 | 大圖連線中斷可延後補抓（§14 v1.14） | | |
 
 ---
 
@@ -144,6 +145,7 @@
 - **不存在的圖回 HTTP 200 + 0 bytes**，不是 404
 - 帶 `Origin`／`Referer` 仍 200 → 無防盜連
 - GitHub Pages 實測回 `Access-Control-Allow-Origin: *`
+- **2026-11 補充（D41）**：上表的 max 18 MB 已過時，2026-11-23／11-30 觀察到 36–41 MB 的原圖；GitHub runner 抓這些大圖時**已觀察到反覆**在 10–36 MB 處連線中斷（`IncompleteRead`，重試 3 次仍斷），本機（台灣）完整。實測範圍：兩次排程、10 張圖
 
 ### 3.7 姊妹專案（quiz）的既有資產
 
@@ -319,6 +321,7 @@ TFDA 未定義兩欄的面向語意。卡片與詳細頁一律標「標註一」
 - 資產鍵碰撞 → 中止
 - 詞彙快照外的新值 → 中止
 - **全有全無**：任一驗證失敗則 `data/` 的**已發布內容**完全不更新
+  - **唯一例外（D41，v1.14）**：≥ 8 MiB 的圖三次皆連線中斷時可標為 `deferred` 延後，其餘照常發布；其他所有失敗型態照舊中止
 - **下載限制**：來源與圖片皆設連線／讀取 timeout、限制 redirect 次數、
   設回應大小上限；逾時或超限視同失敗，走既有重試與中止路徑
 - **併發**：workflow 以 `concurrency` 群組限制同一 branch 僅一個資料更新在跑，
@@ -342,6 +345,7 @@ v1.0 的順序是「先發布 `appearance.json` → 再抓圖」，中間存在
 - `carryHashes()` 仍從**已發布**的 `data/appearance.json` 讀前版雜湊
   （不使用 `$RUNNER_TEMP` staging，否則前版讀不到 → 全量重抓，即姊妹專案的 SC-3 回歸）
 - **不對 `data/img/` 做暫存區與目錄原子交換**（N13、L10）。
+- **v1.14（D41）**：「回填雜湊」擴充為「回填雜湊或標記 `deferred`」；rename 前檢查整份 manifest 的延後數 ≤ 20。
 
 #### D12.1 provenance 不變量（**取代 v1.1 的過強宣稱**）
 
@@ -358,6 +362,8 @@ v1.1 曾寫「資產鍵由許可證字號衍生，跨藥錯圖在建構上不可
 3. **內容一致**：落地檔案的實算 sha256 === `imgs[n].sha256`
 
 三者缺一不可。只驗第 1 條等於沒驗 provenance。
+
+**v1.14（D41）**：`deferred: true` 的圖第 1、2 條照驗，只跳過第 3 條（沒有落地檔可比）。
 
 ### D10 圖片鏡像與 cache key
 
@@ -416,6 +422,8 @@ v1.1 曾寫「資產鍵由許可證字號衍生，跨藥錯圖在建構上不可
    在人工撤銷例外前該圖維持 placeholder。
    **不採「恢復即中止 workflow」**——圖片恢復是好事，用中止懲罰它會讓人
    傾向乾脆不清理例外清單。
+
+**v1.14（D41）**：延後 ≠ 例外清單。延後是管線自動、暫時、每週重試的狀態（逐圖 `deferred: true`）；例外清單仍只能人工寫入。
 
 **已知殘餘風險**：長度剛好不變的改寫，若未被抽樣抽中就會漏。
 抽樣 100/6,798 對「一批同型變更」的偵測力高（k=100 張受影響時約 95%），
@@ -541,7 +549,7 @@ TFDA opendata 42 (ZIP)
 data/appearance.json.staging          ← 尚未發布，使用者看不到
    │  ② tools/fetch-images.py（增量：新增／URL 變更／檔案不存在／雜湊不合法）
    │     季度另跑 --verify-all（D14）
-   ├─ 下載重試 3 次仍失敗                      → 中止（不發布）
+   ├─ 下載重試 3 次仍失敗                      → 中止（不發布）；**除非**符合 D41.1 → 標記 deferred
    ├─ 回應 0 bytes 且不在例外清單               → 視為失敗
    ├─ Pillow 解碼失敗                          → 中止
    ├─ 資產總量 > 200 MB                        → 中止
@@ -608,6 +616,7 @@ items[]: {
 - **不含** `mtok`／`ntok`（D15：載入時現算）
 - **不含** 特殊劑型／特殊氣味（D8：管線監測，不進前端）
 - `imgs` 為空陣列 = 該筆無官方圖或在例外清單中 → UI 顯示 placeholder
+- **v1.14（D41）** `imgs[n].deferred`：選填，存在時只允許 `true`，此時 `sha256` 與 `src_bytes` 皆為 `null`（大圖延後補抓，前端顯示「圖片待補」）。三階段狀態契約見 §14 v1.14 D41.3
 - **缺值一律為 `null` 或空陣列**，不得填入 `"未知"`、`"-"` 等佔位字串。
   唯一例外是 `mark1`／`mark2` 的字面「無」——那是 TFDA 的原值，原樣保留；
   它**不會**產生任何搜尋 token（D3 的逐欄清理自然達成）
@@ -633,12 +642,15 @@ touch target ≥ 44 × 44 px；**只有搜尋列 sticky，條件面板隨頁捲�
 ### 8.2 結果卡片
 
 官方外觀圖片｜中文品名｜英文品名｜許可證字號｜外觀（白｜圓形｜無刻痕）｜
+（v1.14 D41.7：縮圖取第一張完整鏡像的圖；任一張延後時加註「N 張圖片待補」）
+
 標註（標註一：ABC　標註二：10）｜尺寸｜「查看詳細資料」
 
 ### 8.3 詳細（modal）
 
 圖片（多圖可切換）、中文品名、英文品名、許可證字號、形狀、顏色、刻痕、
 外觀尺寸、標註一、標註二。缺值顯示「資料未提供」。
+延後的圖（D41）顯示「圖片待補」＋該張的「查看 TFDA 官方原圖」連結。
 固定標示「資料來源：衛生福利部食品藥物管理署 Open Data」＋ 資料集頁連結。
 
 ### 8.4 結果數量的 UX
@@ -754,6 +766,10 @@ touch target ≥ 44 × 44 px；**只有搜尋列 sticky，條件面板隨頁捲�
 | **C16** | 部分符合區（D17）：單 token 查詢的部分符合區恆為 0；多 token 查詢時逐筆斷言「至少一中、非全中」；**零命中者不得出現在任何區**；且既有三級與未提供區的數字不變 |
 | **C15** | 季度新鮮度檢查（D14）：（a）HEAD 取得正確 `Content-Length`；非 200 或缺標頭一律回 `None`；（b）長度與 `src_bytes` 不同 → 列為官方換圖；（c）**問不出長度 → 列為需人工確認，不得當成沒變**；（d）無 `src_bytes` 基準者跳過而非誤報；（e）抽樣深驗抓得到「長度相同但內容已改寫」；（f）**freshness 模式不得寫入任何檔案**；（g）例外清單中的 URL 仍被探測，恢復者產生警告而**非中止** |
 | **C15b** | `needs_fetch` 的基準補齊：`sha256` 合法但缺 `src_bytes`（或為 0）時**必須重抓**，否則那一張會永久落在 HEAD 掃描的死角 |
+| **C27** | **延後分類（D41.1）**<br>（a）三種允許例外（`ChunkedEncodingError`、`ConnectionError`、`Timeout`）**各有一組**「≥ 8 MiB、三次皆該例外」→ 延後的成功案例<br>（b）邊界：`Content-Length` = 8,388,607 → 中止；= 8,388,608 → 延後；> 64 MiB → 中止（即使三次皆連線中斷）<br>（c）HEAD 失敗、缺 `Content-Length` → 中止<br>（d）**混合重試歷程**：「500→500→Timeout」「Timeout→0 bytes→Timeout」「Timeout→Timeout→解碼失敗」皆中止；另**直接**對 `classify()` 斷言混合歷程在 HEAD 合法時仍不可延後（`process()` 另有一道檢查，只從它測會讓「只看最後一次」的 classify 存活）<br>（e）未帶 `--defer-large` 的同條件 → 中止<br>（f）**同批混合**：正常圖＋可延後圖＋一張不可延後失敗 → 整批中止、manifest 未回寫、未發布<br>（g）成功延後時，逐筆核對**全部 id、每筆來源圖數量與順序**與輸入相同（證明延後沒有剔除記錄或圖項）；連線未建立的案例 `bytes_read` 為 `null` 而非 0 |
+| **C28** | **延後上限（D41.2）**<br>（a）整份 manifest 20 張延後＋其餘完整鏡像 → fetch-images 與 `--publish` 皆成功，逐圖核對狀態符合階段 C（**完整發布成功對照**）<br>（b）21 張 → fetch-images 中止且 manifest 未回寫<br>（c）「前幾週沿用 15 張＋本次新延後 6 張」→ 中止（證明以整份計算）<br>（d）手改 staging 塞入 21 張 `deferred`、其餘守門全部合法 → `--publish` 拒絕，**拒絕訊息指明超限**，staging 仍在、正式 `appearance.json` 位元組不變 |
+| **C29** | **狀態契約與 provenance（D41.3、D41.4）**<br>（a）合法延後圖在「檔案不存在」「殘留舊檔」兩種情境，verify 與 `contractErrors()` 皆通過<br>（b）**以同一合法案例為基底，各只改一處，verify 皆須拒絕**（其中 `deferred: false`、`deferred: true` 配合法 sha256、延後圖 `src_bytes` 非 null 三項，`contractErrors()` 也須拒絕；前端契約刻意不驗非延後圖的 sha256，以免單張壞圖讓全站 fail-closed）：`file` 命名空間錯誤；`src` 換成相鄰記錄的 src；來源圖順序調換；來源圖數量少一張；`src_bytes` 非 null；`deferred: false`；`deferred: true` 配合法 sha256；缺 `deferred` 卻 sha256 為 null（階段 C）<br>（c）混合資料中，非延後圖的缺檔與 hash 不符**仍須拒絕**<br>（d）**正向對照**：D23 階段 B 的合法資料（無 `src_bytes`、無 `deferred`）通過 `contractErrors()`；一般階段 C 的合法資料通過<br>（e）**生命週期**：同一圖「延後 → 下週再延後（位元組與上週相同）→ 補抓成功（移除 `deferred`、填入實算 sha256 與 `src_bytes`）→ 來源未變再跑一次（位元組相同）」<br>（f）`image-exceptions.json` 位元組不變（沿用 C13e） |
+| **C30** | **通知（D41.6）**<br>（a）issue 列出的 `id＋src` 集合**完全等於**剛 push 的 `appearance.json` 中 `deferred: true` 的集合（不多不少）<br>（b）量測值等於注入的已知值（不得為固定 0）<br>（c）有開著的 issue → 更新同一個，不新建；重跑兩次仍只有一個<br>（d）只有已關閉的舊 issue → 建新的，不重開<br>（e）deferred 清空且有開著的 issue → 關閉，留言分列「已補齊」「來源已移除」與「仍無完整鏡像」（圖還在但無合法 sha256；不得併入前兩類）<br>（f）資料 push 失敗 → 待補 issue 不被更新或關閉<br>（g）push 成功但通知 API 失敗 → workflow 紅燈，失敗 issue 文案為「資料已發布」版本，**不含**「維持上一版」<br>（h）C18 權限掃描仍涵蓋 `issues: write`（輔助，不能代替 a–g） |
 
 ### D 組 — 回歸 fixtures
 
@@ -779,6 +795,7 @@ touch target ≥ 44 × 44 px；**只有搜尋列 sticky，條件面板隨頁捲�
 | **E10** | （自動）SW 契約：`activate` **只刪 `pill-` 前綴**的 cache；全檔不得出現 `ignoreSearch`；`networkFirstData` 的 `fetch` 必須早於 `cache.match`，無快取時 `throw` 且**不得合成 `new Response`**，退快取時必須 `notifyClients({type:'OFFLINE_MODE', path})`；install 預抓清單**不得含 `appearance.json`**；圖片快取上限為 0 < N < 6798 的常數、有淘汰路徑、且淘汰掛在 `event.waitUntil()` 上；shell **不得**使用 stale-while-revalidate；每一處 `cache.put` 都必須經 `putSafe`；跨源請求不攔截。**這條只擋原始碼層的移除**——「上限真的成立」「首次重載真的拿到新版」屬執行期行為，由 E11 負責 |
 | **E10b** | （自動）`#offline` 預設 hidden 且內容為空；`OFFLINE_MODE` 的監聽**註冊位置早於 `load()`**（SW 在回應資料之前送訊息）；離線狀態存成變數並在資料載入後補畫；SW 註冊失敗必須被吞掉 |
 | **E13** | （自動＋人工）連寫級 UI（D40）：`TIER_TITLE` 為完全／字首／包含／連寫四級、`TIER_WHY` 四條；分區迴圈上限取 `res.tiers.length`（寫死 3 會「計數有、畫面沒有」）；`TIER_CARD[3]` 為 `joinedCard`，「連寫命中」標示掛進卡片內文；placeholder 為 `例如 10、APO、M 40、FYT061`；app.js 不得自行串接 token。人工：375 px 截圖確認 placeholder 不截斷、連寫卡片標示可見（`.ai-review/evidence/e13-2026-10-28.md`） |
+| **E14** | **前端（D41.7）**（自動＋人工）。本專案刻意不引入 jsdom（見 `tests/ui-smoke.test.mjs` 檔頭），DOM 與 network 斷言走人工留檔；自動部分把判定抽成純函式 `imageView()`（`search.js`）後測：<br>（a）延後圖的 view **不含任何指向 `data/img/` 的 URL**（以 pathname 比對，涵蓋所有 `?v=` 變體），含「舊檔存在、前版有 sha256」情境<br>（b）**指名反例**：同一 id 前版為完整鏡像、新版同索引改為新 src 且延後 → 新版 view 不得帶出前版的 URL 或 sha，必須是「待補」<br>（c）`app.js` 的列表與詳情**都**經 `imageView()` 取圖，不得另行以 `imgs[0]` 或 `imgUrl()` 自組（靜態掃描，剝註解）<br>（d）多圖：第一張正常＋第二張延後 → 列表取第一張並 `deferredCount = 1`；第一張延後＋第二張正常 → 列表取第二張；全部延後 → 列表為「待補」；詳情逐張對應<br>（e）延後圖的官方連結等於**該張**的 `src`（經 `officialUrl` 白名單）<br>（f）對凍結 baseline 把部分圖改為延後，`search()` 對 expected 全部查詢的各分區 **ID sets、順序、數量**與未改前完全相同；**不得重算 expected**<br>（g）首建中、無官方圖兩種文案不變<br>（h）**人工**：Chrome DevTools 開 network，先載入完整鏡像版、再載入延後版（本機兩份 fixture），確認延後圖無 `data/img/` 請求、畫面無舊照片、列表加註與詳情連結可點，留檔 `.ai-review/evidence/e14-<日期>.md` |
 | **E11** | （人工）本機起靜態站實測並留存證據：①SW active、cache key 只有 `pill-` 前綴 ②install 預抓清單不含 `appearance.json` ③二次載入後 `appearance.json` 進 `pill-data-*` ④圖片進 `pill-img-*` 且 URL **保留 `?v=`** ⑤**關閉伺服器後重載**：`#fatal` 仍 hidden、搜尋可用、`#offline` 可見、快取圖片正常顯示 ⑥注入 `last_checked` 過期的狀態檔驗 `is-stale`。每項附截圖或實測輸出 |
 
 ### F 組 — 整體驗收
@@ -863,6 +880,118 @@ CLAUDE.md / README.md / LICENSE / .gitignore / package.json
 ---
 
 ## 14. 修訂紀錄
+
+### v1.13 → v1.14（大圖延後補抓，2026-12-04）
+
+起因：2026-11-23、11-30 週更連兩週因 TFDA 大圖在 runner 上 `IncompleteRead` 整批中止，整週資料未更新。
+完整背景、臨床風險評估與 Codex 規格覆審見 `.ai-review/plan-deferred-images.md`（v0.3）、
+`plan-review-deferred-images.md`、`plan-verdict-deferred-images.md`。使用者裁決：門檻 8 MB、上限 20 張、有延後時綠燈＋issue、第一版不做逾期提醒。
+
+#### D41 大圖連線中斷可延後，其餘照舊全有全無
+
+#### D41.1 可延後的條件與裁決規則
+
+**可延後＝以下全部成立**：
+
+1. 以 `--defer-large` 執行（**只有 workflow 帶**；本機預設嚴格，失敗照舊中止）
+2. **三次嘗試每一次**都是連線中斷類例外：`requests.exceptions.ChunkedEncodingError`（含 `IncompleteRead`）、`requests.exceptions.ConnectionError`、`requests.exceptions.Timeout`
+3. 該圖 HEAD 取得 `Content-Length`，且 **≥ 8 MiB（8,388,608 bytes）** 並 **≤ `MAX_DOWNLOAD_BYTES`（64 MiB）**
+
+**裁決優先順序**（由上往下，先命中者決定）：
+
+| 順序 | 情況 | 結果 |
+|---|---|---|
+| 1 | 任一次嘗試出現**不可延後**的失敗（HTTP 非 200、200＋0 bytes、回應超過上限、解碼失敗） | **中止**（不論其他嘗試是什麼） |
+| 2 | HEAD 的 `Content-Length` > 64 MiB | **中止**（超限優先於延後） |
+| 3 | HEAD 失敗、缺 `Content-Length`、或 < 8 MiB | **中止** |
+| 4 | 未帶 `--defer-large` | **中止** |
+| 5 | 三次皆連線中斷類 | **延後** |
+
+**量測欄位語意**（只用於本次報告，不寫入 manifest）：
+- `content_length`：HEAD 回傳值
+- `bytes_read`、`elapsed_s`：**最後一次**嘗試的已讀 bytes 與耗時；三次各自的值一併列出
+- 連線建立前就失敗（讀到 0 bytes 之前）→ `bytes_read` 記為 `null` 並註明「連線未建立」；**不得**以 0 或其他看似實測的值代替未知
+
+> 8 MiB 門檻把延後範圍鎖在已觀察到的失敗形態（已讀最少 10.2 MB 才斷）。
+> 小圖連線中斷代表的是來源或網路真的出問題，那正是要紅燈的情況。
+
+#### D41.2 延後數量上限
+
+延後上限 **20 張**，以**整份候選 manifest** 中 `deferred: true` 的圖片總數計算（含前幾週沿用、這週仍未補到的），不是只算本次工作子集。
+
+- fetch-images 結束時 > 20 → 中止、manifest 不回寫
+- `--publish` **再獨立檢查一次**；拒絕時 staging 不消耗、正式 `appearance.json` 位元組不變
+
+#### D41.3 逐圖狀態契約（**三個階段分開定義**）
+
+`imgs[n]` 新增選填欄位 `deferred`，**存在時只允許值 `true`**（不得寫 `false`，避免假 diff、維持 C9 冪等）。
+
+| 階段 | 判定方式 | 合法的逐圖狀態 |
+|---|---|---|
+| **A. 抓圖前／抓圖中 staging** | `.staging` 尚未通過 publish | 允許 `sha256: null`（尚未處理），不檢查完整性 |
+| **B. D23 metadata-only 已發布** | `meta.images_complete === false` | `{file, src, sha256: null}`，`src_bytes` 可缺；**不得**出現 `deferred`（D23 行為與文案不變） |
+| **C. 一般已發布** | `meta.images_complete === true` | 只能是兩種之一：①**完整鏡像**：合法 sha256＋正整數 `src_bytes`、無 `deferred`；②**延後**：`deferred: true`＋`sha256: null`＋`src_bytes: null` |
+
+階段 C 之外的任何組合（例如 `deferred: true` 配合法 sha256、無 `deferred` 卻 sha256 為 null、`deferred` 為 `false`、延後圖 `src_bytes` 非 null）一律為錯誤。
+
+**各檢查點適用的階段**：
+
+| 檢查點 | 適用 |
+|---|---|
+| `verify-data.mjs` | 階段 C（現行對 null sha256 報錯的行為只對「無 `deferred`」維持） |
+| `--publish` | 產出必須符合階段 C；**取代**現行「任何非法 sha256 一律拒絕」，其餘既有守門（`images_bytes` 正整數等）保留 |
+| 前端 `contractErrors()`（B24） | 依 `meta.images_complete` 選 B 或 C 驗證；`deferred` 非 `true` 或與 sha256 衝突 → 契約錯誤（D16 fail-closed）。**階段 B 的合法資料不得被拒** |
+
+**provenance（D12.1）對延後圖**：第 1 條（命名空間）、第 2 條（來源歸屬：同 id、順序、數量）**照驗**；只有第 3 條（內容一致）跳過。
+
+**URL 變更（官方換圖）而延後時**：`data/img/` 可能殘留舊檔。前端以 sha256 為 null 判斷不請求，**不得**顯示舊檔（那會是新資料配舊照片，威脅模型第 3 項）。舊檔留待補抓時覆寫。
+
+#### D41.4 下一輪的行為
+
+- `fetch-appearance.mjs` 只在同 id、同索引、`src` 相同且 sha256 合法時沿用 sha256／`src_bytes` → 延後圖不會被沿用 → `needs_fetch()` 判為待抓 → 每週自動重試。
+- **成功回填時必須同時移除 `deferred`**（現行回填只寫 sha256、`src_bytes`，需明定此轉移；見 C29 生命週期）。
+- 再次延後時維持 `deferred: true`，產物位元組與上週相同（冪等）。
+
+#### D41.5 本機補抓（完整狀態序列）
+
+1. `git pull` 取得最新已發布版本（`data/appearance.json` 含 `deferred` 項）
+2. **重建 canonical staging**：`npm run build`（重抓來源；`carryHashes()` 沿用已發布的合法雜湊，延後圖 sha256 為 null 不被沿用 → 落入待抓）。不得手改 JSON
+3. `PYTHONIOENCODING=utf-8 uv run tools/fetch-images.py`，**不帶** `--defer-large`：任何一張失敗照舊中止，不會產生新的延後項
+4. verify → `--publish`（產物須符合階段 C；補齊後 `deferred` 數為 0）
+5. `git commit` ＋ `git push`
+6. issue 在**下一次 workflow 成功 push 後**的通知同步步驟自動關閉（不新增排程；見 D41.6）
+
+**未 push 不算完成**：只有本機 commit 時，網站與 issue 都不會更新。
+
+#### D41.6 通知（綁定已成功 push 的快照）
+
+**唯一持久狀態**是已發布 `appearance.json` 裡的逐圖 `deferred`。issue 內容是它的衍生結果；量測值只是本次執行的暫時報告。不另建待補清單。
+
+**步驟順序**：資料 push 成功 → 通知同步步驟（讀**剛 push 的** `appearance.json` 計算 deferred 集合）。
+
+| 情況 | 行為 |
+|---|---|
+| deferred 集合非空 | 以固定 label 搜尋**開著的** issue；有 → 更新內文；無 → 建立。內文逐張列 `id`、`src`、`content_length`、`bytes_read`、`elapsed_s`、本機補抓步驟（D41.5） |
+| deferred 集合為空，且有開著的 issue | 留言並關閉。留言**忠實列出原因**：已補齊（現在有 sha256）、來源已移除該圖或該筆、仍無完整鏡像（圖還在但無合法 sha256） |
+| 已關閉的舊 issue | 不重開；下次有延後時建新 issue |
+| **資料 push 失敗** | 走既有失敗步驟；**不得**更新或關閉待補 issue |
+| **push 成功但通知 API 失敗** | workflow 標紅，失敗步驟的 issue 文案改為「**資料已發布**，但待補通知同步失敗」——不得沿用「已發布的資料維持上一版」（那會是假話）。下次執行時通知步驟會依當時的 deferred 集合收斂 |
+
+現行失敗步驟需依「push 步驟是否成功」區分兩種文案。
+
+#### D41.7 前端
+
+**逐圖文案**（sha256 為 null 時）：
+
+| 狀態 | 文案 |
+|---|---|
+| `meta.images_complete === false`（D23 首建中） | 鏡像圖片建置中（現行） |
+| `deferred === true` | **圖片待補**＋「查看 TFDA 官方原圖」連結（該張的 `src`，開新分頁） |
+| 其餘（無官方圖、例外清單） | 官方暫無可用圖片（現行） |
+
+**多圖記錄**：
+- 列表縮圖：顯示**第一張完整鏡像的圖**；若全部延後則顯示「圖片待補」。只要**任一張**延後，卡片加註「N 張圖片待補」。不得因有延後就遮掉同筆正常圖，也不得以同筆其他圖冒充延後那張
+- 詳情：逐張顯示；延後那張顯示「圖片待補」＋**該張自己的** `src` 連結
 
 ### v1.12 → v1.13（H1 刻字連寫，2026-10-28）
 

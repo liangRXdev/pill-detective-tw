@@ -53,8 +53,12 @@ jobs:
 
       # ② 增量鏡像圖片。失敗即整批中止，staging 不回寫。
       #    **不得**用「把該張剔除」吸收暫時性失敗。
+      #    唯一例外（D41，v1.14）：runner 抓 TFDA 大圖已觀察到反覆中途斷線，那不是暫時性失敗。
+      #    `--defer-large` 只讓「≥ 8 MiB 且三次皆連線中斷」的圖標為 deferred 延後，
+      #    其餘照常發布；任何其他失敗型態照舊中止，整份延後 > 20 張也中止。
+      #    量測報告寫到 RUNNER_TEMP（不進 repo），給下面的通知步驟用。
       - name: 鏡像圖片
-        run: uv run tools/fetch-images.py
+        run: uv run tools/fetch-images.py --defer-large --report "$RUNNER_TEMP/deferred-report.json"
 
       # ③ 完整性與 provenance（D12.1 三條）
       - name: 驗證產物
@@ -78,6 +82,7 @@ jobs:
       # 順序很重要：先只 stage 資料與圖片來判定來源是否真的變了，
       # 再寫 status.json。反過來的話 status.json 的 diff 會讓每週都被判成「資料有更新」。
       - name: 提交
+        id: commit
         run: |
           git config user.name  'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
@@ -101,13 +106,49 @@ jobs:
           fi
           git push
 
-      # 失敗時開 issue，讓「幅度超門檻需人工裁決」不會靜靜地紅在 Actions 頁裡
-      - name: 失敗時開 issue
-        if: failure()
+      # D41.6：待補通知只能對應**已成功 push 的快照**——所以放在提交之後、只在前面全部成功時跑。
+      # 讀剛 push 的 data/appearance.json 算延後集合：有 → 建立或更新單一 issue；清空 → 留言並關閉。
+      # 這一步失敗時，資料其實已經發布了；下面的失敗步驟會改用「資料已發布」的文案。
+      - name: 同步待補通知
+        id: notify
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7.1.0
         with:
           script: |
+            const { pathToFileURL } = require('url');
+            const ws = process.env.GITHUB_WORKSPACE;
+            const { syncDeferredIssue } = await import(pathToFileURL(`${ws}/tools/deferred-issue.mjs`).href);
+            await syncDeferredIssue({
+              github, context,
+              appearancePath: `${ws}/data/appearance.json`,
+              reportPath: `${process.env.RUNNER_TEMP}/deferred-report.json`,
+            });
+
+      # 失敗時開 issue，讓「幅度超門檻需人工裁決」不會靜靜地紅在 Actions 頁裡
+      #
+      # D41.6：提交步驟成功、之後才失敗（只可能是通知同步）時，資料**已經發布**了——
+      # 這時沿用「已發布的資料維持上一版」就是假話，維護者會對已發布資料做錯誤處置。
+      # 提交步驟沒成功時，才是真正的「維持上一版」；這種情況**不得**動待補 issue。
+      - name: 失敗時開 issue
+        if: failure()
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7.1.0
+        env:
+          COMMIT_OUTCOME: ${{ steps.commit.outcome }}
+        with:
+          script: |
             const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            if (process.env.COMMIT_OUTCOME === 'success') {
+              await github.rest.issues.create({
+                owner: context.repo.owner, repo: context.repo.repo,
+                title: `待補通知同步失敗（${new Date().toISOString().slice(0,10)}，資料已發布）`,
+                body: [
+                  '**資料已發布**（提交步驟成功），但「圖片待本機補抓」issue 同步失敗。',
+                  '網站內容是新版；待補 issue 的清單可能過期，下次週更成功時會依當時資料收斂。',
+                  '',
+                  `執行紀錄：${url}`,
+                ].join('\n'),
+              });
+              return;
+            }
             await github.rest.issues.create({
               owner: context.repo.owner, repo: context.repo.repo,
               title: `資料更新失敗（${new Date().toISOString().slice(0,10)}）`,

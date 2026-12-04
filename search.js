@@ -227,6 +227,45 @@ export function isOfficialImgUrl(src) {
   }
 }
 
+// ── 圖片顯示判定（D10.1、D41.7）──────────────────────────────────────
+
+/**
+ * 圖片 URL 帶內容版本（D10.1）。
+ *
+ * 檔名固定為 `sha1(id)-n.webp`，TFDA 原地換圖後我方檔案內容變、URL 不變，
+ * 已快取的瀏覽器會繼續顯示舊圖——那正是威脅模型的「新資料配舊圖片」。
+ */
+export const imgUrl = (g) => `data/${g.file}${g.sha256 ? `?v=${g.sha256.slice(0, 8)}` : ''}`;
+
+/**
+ * 逐圖與縮圖的顯示判定。列表與詳情**都必須**經過這裡（驗收 E14c）。
+ *
+ * 從 `app.js` 抽出來是為了測得到——本專案刻意不引入 jsdom，留在 app.js 就只剩原始碼掃描。
+ *
+ * - `img`：完整鏡像，`url` 帶 `?v=`
+ * - `deferred`（D41）：大圖延後待補。**`url` 一律為 null**——`data/img/` 可能殘留官方換圖前的舊檔，
+ *   請求它就是新資料配舊照片（威脅模型第 3 項）。延後判定**先於** sha256，
+ *   就算資料被弄成 `deferred` 配 sha256，也不會請求檔案
+ * - `building`：D23 首建中；`none`：無官方圖或例外清單
+ *
+ * 縮圖取**第一張完整鏡像**的圖（多圖時第一張延後、第二張正常 → 顯示第二張）；
+ * 沒有任何完整鏡像時，有延後就顯示待補。`deferredCount` 供卡片加註。
+ */
+export function imageView(item, imagesComplete = true) {
+  const empty = imagesComplete ? 'none' : 'building';
+  const shots = (item.imgs ?? []).map((g) => {
+    const href = isOfficialImgUrl(g.src) ? g.src : null;
+    if (g.deferred === true) return { kind: 'deferred', url: null, href };
+    if (g.sha256) return { kind: 'img', url: imgUrl(g), href };
+    return { kind: empty, url: null, href };
+  });
+  const thumb = shots.find((s) => s.kind === 'img')
+    ?? shots.find((s) => s.kind === 'deferred')
+    ?? shots[0]
+    ?? { kind: empty, url: null, href: null };
+  return { shots, thumb, deferredCount: shots.filter((s) => s.kind === 'deferred').length };
+}
+
 // ── 資料新鮮度的日期運算（D28）──────────────────────────────────────
 //
 // 與 IMG_ORIGIN 同一條理由放在這裡：**寫入端與判讀端必須用同一套日期定義**。
@@ -331,6 +370,13 @@ export function contractErrors(payload) {
     if (!Array.isArray(it.imgs)) return `${it.id} 的 imgs 不是陣列`;
     for (const g of it.imgs) {
       if (!g || typeof g.file !== 'string' || typeof g.src !== 'string') return `${it.id} 的 imgs 結構損壞`;
+      // D41.3：延後標記只允許 true、只出現在一般發布（階段 C）、且兩個欄位都必須是 null。
+      // **刻意不驗非延後圖的 sha256**：那會讓單張壞圖使全站 fail-closed，完整驗證由 verify-data 承擔
+      if ('deferred' in g) {
+        if (g.deferred !== true) return `${it.id} 的 imgs.deferred 只允許 true（${JSON.stringify(g.deferred)}）`;
+        if (payload.meta.images_complete === false) return `${it.id} 在首建中（images_complete=false）卻含延後標記`;
+        if (g.sha256 !== null || g.src_bytes !== null) return `${it.id} 的延後圖 sha256／src_bytes 必須是 null`;
+      }
     }
   }
   return null;
