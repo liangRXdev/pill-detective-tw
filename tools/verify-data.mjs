@@ -17,7 +17,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { splitMulti, COLORS, SHAPES, SCORE_MARKS, isOfficialImgUrl, IMG_ORIGIN } from '../search.js';
-import { assetKey, isSha256, readZipEntries, pickDataFile } from './fetch-appearance.mjs';
+import { assetKey, imgStateError, readZipEntries, pickDataFile, DEFER_MAX } from './fetch-appearance.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -96,6 +96,7 @@ export function verify(payload, srcRows, opts = {}) {
   // ── D12.1 provenance 三條 ────────────────────────────────────────
   const exKeys = new Set(exceptions.map((x) => `${x.id}\u0000${x.src}`));
   let checkedContent = 0;
+  let deferred = 0;
   for (const it of items) {
     const row = srcById.get(it.id);
     if (!row) continue;
@@ -116,19 +117,17 @@ export function verify(payload, srcRows, opts = {}) {
       // (a) 命名空間
       const want = `img/${assetKey(it.id)}-${n}.webp`;
       if (g.file !== want) E(`${it.id} 第 ${n} 張的 file 應為 ${want}，實際 ${g.file}`);
-      // sha256 格式（**轉檔後 WebP** 的雜湊）
-      if (!isSha256(g.sha256)) E(`${it.id} 第 ${n} 張的 sha256 格式不合法：${JSON.stringify(g.sha256)}`);
+      // D41.3 階段 C 的逐圖狀態：完整鏡像（合法 sha256＋src_bytes）或延後（deferred:true＋兩個 null）
+      const stateErr = imgStateError(g);
+      if (stateErr) E(`${it.id} 第 ${n} 張的狀態不合法：${stateErr}`);
+      if (g.deferred === true) deferred++;
       // src 的 origin：v0.1 起這個 URL 會成為詳細頁上一個**可點的外部連結**。
       // 上面 (b) 只保證它與來源列一致；來源列本身若出現別的 origin，
       // 那個 origin 就會被我們發布出去。發布前擋在這裡（與前端同一條規則）。
       if (!isOfficialImgUrl(g.src)) E(`${it.id} 第 ${n} 張的 src 不在官方 origin（${IMG_ORIGIN}）：${g.src}`);
-      // src_bytes（**原圖** 的 Content-Length）是 D14 HEAD 掃描的唯一基準。
-      // 缺了不會有任何畫面異常，但那一張會永久落在新鮮度檢查的死角。
-      if (!Number.isInteger(g.src_bytes) || g.src_bytes <= 0) {
-        E(`${it.id} 第 ${n} 張缺 src_bytes（D14 的 HEAD 掃描會跳過它）：${JSON.stringify(g.src_bytes)}`);
-      }
-      // (c) 內容一致
-      if (skipContent || !imgDir) continue;
+      // （src_bytes 是 D14 HEAD 掃描的唯一基準；缺漏由上面的 imgStateError 擋）
+      // (c) 內容一致。**延後圖只跳過這一條**（沒有落地檔可比；殘留的舊檔不得拿來比）
+      if (skipContent || !imgDir || stateErr || g.deferred === true) continue;
       const p = path.join(imgDir, path.basename(g.file));
       if (!fs.existsSync(p)) { E(`${it.id} 第 ${n} 張的檔案不存在：${g.file}`); continue; }
       const actual = crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
@@ -136,6 +135,8 @@ export function verify(payload, srcRows, opts = {}) {
       checkedContent++;
     }
   }
+
+  if (deferred > DEFER_MAX) E(`延後 ${deferred} 張，超過上限 ${DEFER_MAX}（D41.2）`);
 
   // ── 例外清單一致性（D14）─────────────────────────────────────────
   for (const x of exceptions) {
@@ -149,7 +150,7 @@ export function verify(payload, srcRows, opts = {}) {
     }
   }
 
-  return Object.assign(errs, { checkedContent });
+  return Object.assign(errs, { checkedContent, deferred });
 }
 
 // ── CLI ─────────────────────────────────────────────────────────────
@@ -182,6 +183,7 @@ function main() {
     + `　例外 ${exceptions.length} 筆`);
   if (skipContent) console.log('  ⚠ --skip-content：**未驗證檔案內容與 manifest 一致**（D12.1 第三條）');
   else console.log(`  實算並比對 sha256 的檔案：${errs.checkedContent ?? 0}`);
+  if (errs.deferred) console.log(`  ⏸ 延後待補（D41）：${errs.deferred} 張（只跳過內容一致，命名空間與來源歸屬照驗）`);
 
   if (errs.length) {
     console.error(`\n✖ 驗證失敗（${errs.length} 項）：`);

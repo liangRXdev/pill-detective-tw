@@ -8,7 +8,7 @@
 import {
   COLORS, SHAPES, SCORE_MARKS, SCORE_ANY,
   indexItems, search, resultStates, relaxSuggestions, ResultState, hasActiveCriteria,
-  isOfficialImgUrl, officialLeafletUrl,
+  officialLeafletUrl, imageView,
   freshnessView, contractErrors,
 } from './search.js';
 
@@ -41,6 +41,8 @@ let offlineData = false;
 let dataVersion = null;
 
 const imagePlaceholder = () => imagesComplete ? '官方暫無可用圖片' : '鏡像圖片建置中';
+/** `imageView()` 的 kind → placeholder 文案。`deferred` 是 D41 大圖延後（官方有圖、鏡像尚未補到） */
+const PH_TEXT = { building: '鏡像圖片建置中', none: '官方暫無可用圖片', deferred: '圖片待補' };
 
 // ── 資料載入：任何契約違反都 fail-closed（D16）────────────────────
 
@@ -200,28 +202,13 @@ const onInput = (key) => (e) => {
 
 // ── 卡片 ──────────────────────────────────────────────────────────
 
-/**
- * 圖片 URL 帶內容版本（D10.1）。
- *
- * 檔名固定為 `sha1(id)-n.webp`，TFDA 原地換圖後我方檔案內容變、URL 不變，
- * 已快取的瀏覽器會繼續顯示舊圖——那正是威脅模型的「新資料配舊圖片」。
- */
-const imgUrl = (g) => `data/${g.file}${g.sha256 ? `?v=${g.sha256.slice(0, 8)}` : ''}`;
-
-/**
- * 官方原圖連結的 href。
- *
- * href 來自**資料**（`imgs[].src`），不是原始碼裡的常數——E5b 那道原始碼掃描
- * 看不到它。白名單用 `search.js` 的 `isOfficialImgUrl`，與管線發布前的守門同一條規則。
- */
-const officialUrl = (src) => (isOfficialImgUrl(src) ? src : null);
-
 function thumb(item, size) {
   const box = el('div', 'thumb');
   if (size) { box.style.width = size; box.style.height = size; }
-  const g = item.imgs[0];
-  if (!g || !g.sha256) {
-    box.appendChild(el('span', 'ph', imagePlaceholder()));
+  // D41.7：取第一張完整鏡像的圖；判定與 URL 一律來自 imageView()（E14c）
+  const shot = imageView(item, imagesComplete).thumb;
+  if (shot.kind !== 'img') {
+    box.appendChild(el('span', 'ph', PH_TEXT[shot.kind]));
     return box;
   }
   const img = el('img');
@@ -230,7 +217,7 @@ function thumb(item, size) {
   img.alt = '';                       // 純視覺比對用，品名已在旁邊，避免螢幕閱讀器重複
   // 失敗時換成 placeholder，**不得留下瀏覽器破圖 icon**（F4）
   img.addEventListener('error', () => box.replaceChildren(el('span', 'ph', imagePlaceholder())));
-  img.src = imgUrl(g);
+  img.src = shot.url;
   box.appendChild(img);
   return box;
 }
@@ -264,6 +251,13 @@ function card(item, reasons = null, viaJoin = false) {
   body.appendChild(el('div', 'ap', [fmt(item.color), fmt(item.shape), fmt(item.score_mark)]
     .map((v) => v ?? NA).join('｜')));
   body.appendChild(el('div', 'lic', item.id));
+  // D41.7：任一張延後就加註，縮圖顯示的是哪一張都一樣——多圖記錄的缺圖不得被藏起來
+  const pending = imageView(item, imagesComplete).deferredCount;
+  if (pending) {
+    const note = el('div', 'vwhy');
+    note.appendChild(el('span', null, `${pending} 張圖片待補`));
+    body.appendChild(note);
+  }
   if (reasons && reasons.length) {
     const why = el('div', 'vwhy');
     for (const r of reasons) why.appendChild(el('span', null, VARIANT_WHY[r] ?? r));
@@ -442,22 +436,24 @@ function openDetail(item) {
   body.appendChild(identity);
 
   const shots = el('div', 'shots');
-  if (item.imgs.length) {
-    for (const g of item.imgs) {
+  const view = imageView(item, imagesComplete);
+  if (view.shots.length) {
+    for (const v of view.shots) {
       const shot = el('div', 'shot');
       const box = el('div', 'thumb');
-      if (!g.sha256) {
-        // 鏡像缺這一張時仍留下官方原圖連結——那是使用者唯一還看得到外觀的路
-        box.appendChild(el('span', 'ph', imagePlaceholder()));
+      if (v.kind !== 'img') {
+        // 鏡像缺這一張時仍留下**該張自己的**官方原圖連結——那是使用者唯一還看得到外觀的路
+        box.appendChild(el('span', 'ph', PH_TEXT[v.kind]));
       } else {
         const img = el('img');
         img.loading = 'lazy'; img.decoding = 'async'; img.alt = '';
         img.addEventListener('error', () => box.replaceChildren(el('span', 'ph', imagePlaceholder())));
-        img.src = imgUrl(g);
+        img.src = v.url;
         box.appendChild(img);
       }
       shot.appendChild(box);
-      const href = officialUrl(g.src);
+      // href 已在 imageView() 經 isOfficialImgUrl 白名單（與管線同一條規則）
+      const href = v.href;
       if (href) {
         const a = el('a', null, '查看 TFDA 官方原圖');
         a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer';

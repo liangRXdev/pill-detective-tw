@@ -20,6 +20,7 @@ import { makeZip, srcRow, srcRows } from './_zip.mjs';
 import {
   dosDateToISO, carryHashes, isSha256, assetKey, findAssetKeyCollisions,
   watchEmptyFields, checkVocab, readZipEntries, pickDataFile, metadataOnlyPayload,
+  imgStateError, DEFER_MAX,
 } from '../tools/fetch-appearance.mjs';
 import { verify } from '../tools/verify-data.mjs';
 import { buildStatus } from '../tools/write-status.mjs';
@@ -1134,4 +1135,141 @@ test('C26 原始碼不得含字面 NUL 字元（工具會把檔案當 binary，g
     }
   }
   assert.ok(scanned >= 20, `C26: 對照組失效 —— 只掃了 ${scanned} 個檔`);
+});
+
+// ── D41 大圖延後（v1.14）：--publish 與 verify 的狀態契約 ─────────────
+
+/** 建好 staging，把前 n 張設為延後、其餘設為完整鏡像 */
+function stagedWithDeferred(n, total = 5100) {
+  const ws = workspace();
+  const zip = writeZip(ws.dir, srcRows(total));
+  assert.equal(run(['--source', zip, '--out', ws.out, '--vocab-lock', ws.lock]).code, 0);
+  const stagedPath = `${ws.out}.staging`;
+  const staged = JSON.parse(fs.readFileSync(stagedPath, 'utf8'));
+  staged.items.flatMap((it) => it.imgs).forEach((g, i) => {
+    if (i < n) { g.sha256 = null; g.src_bytes = null; g.deferred = true; }
+    else { g.sha256 = 'a'.repeat(64); g.src_bytes = 1234; }
+  });
+  staged.meta.images_bytes = 91239644;
+  fs.writeFileSync(stagedPath, JSON.stringify(staged), 'utf8');
+  return { ws, stagedPath };
+}
+
+test('C28a --publish：整份 20 張延後＋其餘完整鏡像 → 成功，逐圖符合階段 C（完整發布成功對照）', () => {
+  const { ws } = stagedWithDeferred(DEFER_MAX);
+  const r = run(['--out', ws.out, '--publish']);
+  assert.equal(r.code, 0, r.stderr);
+  const imgs = JSON.parse(fs.readFileSync(ws.out, 'utf8')).items.flatMap((it) => it.imgs);
+  assert.equal(imgs.length, 5100, 'C28a: 發布後圖項數量被改動');
+  assert.equal(imgs.filter((g) => g.deferred === true).length, DEFER_MAX);
+  assert.ok(imgs.every((g) => imgStateError(g) === null), 'C28a: 發布產物有不合法的逐圖狀態');
+});
+
+test('C28d --publish：手改 staging 塞入 21 張延後、其餘守門皆合法 → 拒絕且指明超限，不消耗 staging', () => {
+  const { ws, stagedPath } = stagedWithDeferred(DEFER_MAX + 1);
+  const before = fs.readFileSync(stagedPath);
+  const r = run(['--out', ws.out, '--publish']);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, new RegExp(`延後 ${DEFER_MAX + 1} 張，超過上限 ${DEFER_MAX}`), 'C28d: 拒絕原因不是超限');
+  assert.ok(!fs.existsSync(ws.out), 'C28d: 拒絕切換時不得產生正式版');
+  assert.ok(before.equals(fs.readFileSync(stagedPath)), 'C28d: 拒絕切換不得改動候選版本');
+});
+
+test('C28d-2 --publish：已有正式版時，超限拒絕不得改動正式版位元組', () => {
+  const ws = workspace();
+  publish(ws, srcRows(5100));
+  const published = fs.readFileSync(ws.out);
+  const stagedPath = `${ws.out}.staging`;
+  const staged = JSON.parse(published.toString('utf8'));
+  staged.items.flatMap((it) => it.imgs).slice(0, DEFER_MAX + 1)
+    .forEach((g) => { g.sha256 = null; g.src_bytes = null; g.deferred = true; });
+  fs.writeFileSync(stagedPath, JSON.stringify(staged), 'utf8');
+  const r = run(['--out', ws.out, '--publish']);
+  assert.notEqual(r.code, 0);
+  assert.ok(published.equals(fs.readFileSync(ws.out)), 'C28d: 正式版被改動');
+  assert.ok(fs.existsSync(stagedPath), 'C28d: staging 被消耗');
+});
+
+test('C29b --publish：非法逐圖狀態各自被拒（deferred:false、deferred 配 sha256、延後圖 src_bytes 非 null、無 deferred 卻 null）', () => {
+  const mutations = [
+    ['deferred:false', (g) => { g.deferred = false; }],
+    ['deferred 配合法 sha256', (g) => { g.deferred = true; g.sha256 = 'a'.repeat(64); g.src_bytes = null; }],
+    ['延後圖 src_bytes 非 null', (g) => { g.deferred = true; g.sha256 = null; g.src_bytes = 1234; }],
+    ['無 deferred 卻 sha256 null', (g) => { delete g.deferred; g.sha256 = null; g.src_bytes = null; }],
+  ];
+  for (const [label, mut] of mutations) {
+    const { ws, stagedPath } = stagedWithDeferred(1);
+    const staged = JSON.parse(fs.readFileSync(stagedPath, 'utf8'));
+    mut(staged.items[0].imgs[0]);
+    fs.writeFileSync(stagedPath, JSON.stringify(staged), 'utf8');
+    const r = run(['--out', ws.out, '--publish']);
+    assert.notEqual(r.code, 0, `C29b: ${label} 被放行`);
+    assert.ok(!fs.existsSync(ws.out), `C29b: ${label} 產生了正式版`);
+  }
+});
+
+test('C29a／b／c verify：合法延後圖照過；同一案例只改一處各自被拒；非延後圖的缺檔與 hash 不符照抓', () => {
+  const ws = workspace();
+  const two = 'https://mcp.fda.gov.tw/a?c=o;;;https://mcp.fda.gov.tw/b?c=o';
+  const rows = [srcRow({ 外觀圖檔連結: two }), ...srcRows(2).slice(1)];
+  const id = rows[0]['許可證字號'];
+  const id2 = rows[1]['許可證字號'];
+  const imgDir = path.join(ws.dir, 'img');
+  fs.mkdirSync(imgDir);
+  const content = Buffer.from('mirrored webp');
+  const sha = crypto.createHash('sha256').update(content).digest('hex');
+  const file0 = `img/${assetKey(id)}-0.webp`;
+  const file1 = `img/${assetKey(id)}-1.webp`;
+  const file2 = `img/${assetKey(id2)}-0.webp`;
+  fs.writeFileSync(path.join(imgDir, path.basename(file0)), content);
+  fs.writeFileSync(path.join(imgDir, path.basename(file2)), content);
+  const base = () => ({
+    meta: { schema: 1, count: 2, source_rows: 2, vocab: { color: ['白'], shape: ['圓形'], score_mark: ['無'] } },
+    items: [
+      { id, imgs: [
+        { file: file0, src: 'https://mcp.fda.gov.tw/a?c=o', sha256: sha, src_bytes: 99 },
+        { file: file1, src: 'https://mcp.fda.gov.tw/b?c=o', sha256: null, src_bytes: null, deferred: true },
+      ] },
+      { id: id2, imgs: [{ file: file2, src: rows[1]['外觀圖檔連結'], sha256: sha, src_bytes: 99 }] },
+    ],
+  });
+  const errsOf = (p) => verify(p, rows, { imgDir }).filter((e) => !e.startsWith('search.js 的'));
+
+  // (a) 合法延後圖：檔案不存在 → 通過；殘留舊檔（內容與任何 sha 無關）→ 仍通過，不得拿去比
+  assert.deepEqual(errsOf(base()), [], 'C29a: 合法延後圖（缺檔）被拒');
+  fs.writeFileSync(path.join(imgDir, path.basename(file1)), Buffer.from('stale old photo'));
+  assert.deepEqual(errsOf(base()), [], 'C29a: 殘留舊檔時合法延後圖被拒（不該比對延後圖的內容）');
+  assert.equal(verify(base(), rows, { imgDir }).deferred, 1);
+
+  // (b) 只改一處，各自必須被拒
+  const muts = [
+    ['file 命名空間錯誤', (p) => { p.items[0].imgs[1].file = `img/${assetKey(id2)}-1.webp`; }, /file 應為/],
+    ['src 換成相鄰記錄的', (p) => { p.items[0].imgs[1].src = rows[1]['外觀圖檔連結']; }, /imgs 來源不符/],
+    ['來源圖順序調換', (p) => { p.items[0].imgs.reverse(); }, /imgs 來源不符/],
+    ['來源圖少一張', (p) => { p.items[0].imgs.pop(); }, /imgs 來源不符/],
+    ['src_bytes 非 null', (p) => { p.items[0].imgs[1].src_bytes = 5; }, /src_bytes 必須是 null/],
+    ['deferred:false', (p) => { p.items[0].imgs[1].deferred = false; }, /deferred 只允許 true/],
+    ['deferred 配合法 sha256', (p) => { p.items[0].imgs[1].sha256 = sha; }, /sha256 必須是 null/],
+    ['缺 deferred 卻 sha256 null', (p) => { delete p.items[0].imgs[1].deferred; }, /sha256 格式不合法/],
+  ];
+  for (const [label, mut, re] of muts) {
+    const p = base();
+    mut(p);
+    const errs = errsOf(p);
+    assert.ok(errs.some((e) => re.test(e)), `C29b: ${label} 未被拒（${errs.join(' / ') || '無錯誤'}）`);
+  }
+
+  // (c) 混合資料中，非延後圖的 hash 不符與缺檔照抓
+  const badHash = base(); badHash.items[1].imgs[0].sha256 = 'b'.repeat(64);
+  assert.ok(errsOf(badHash).some((e) => /檔案內容與 manifest 不符/.test(e)), 'C29c: 非延後圖 hash 不符被放過');
+  fs.unlinkSync(path.join(imgDir, path.basename(file2)));
+  assert.ok(errsOf(base()).some((e) => /檔案不存在/.test(e)), 'C29c: 非延後圖缺檔被放過');
+});
+
+test('C29f 延後流程不得寫入 image-exceptions.json（沿用 C13e）', () => {
+  const ex = path.join(ROOT, 'data/image-exceptions.json');
+  const before = fs.readFileSync(ex);
+  const { ws } = stagedWithDeferred(3);
+  assert.equal(run(['--out', ws.out, '--publish']).code, 0);
+  assert.ok(before.equals(fs.readFileSync(ex)), 'C29f: 例外清單被改動');
 });

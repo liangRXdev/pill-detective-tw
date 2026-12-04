@@ -228,8 +228,13 @@ test('E5e 官方原圖連結必須走 origin 白名單，且不得自己抄一�
   // 弱化版本：`a.href = g.src` 直接指派。B13 驗的是白名單函式本身正確，
   // 這條驗的是 UI **真的有經過它**——只驗函式的話，繞過它一樣全綠。
   assert.ok(!/\.href = g\.src/.test(src), 'E5e: 未經白名單就把來源 URL 當成 href');
-  assert.match(src, /officialUrl\(g\.src\)/);
-  assert.match(src, /isOfficialImgUrl\(src\)/);
+  // v1.14（D41.7）：href 改由 search.js 的 imageView() 算，app.js 只能用它給的 v.href
+  assert.match(src, /const href = v\.href;/);
+  assert.ok(!/\.src[^;]*href|href[^;]*g\.src/.test(src.replace(/img\.src = (shot|v)\.url/g, '')),
+    'E5e: app.js 不得自行從 imgs[].src 組 href');
+  const lib = stripComments(read('search.js'));
+  assert.match(lib, /const href = isOfficialImgUrl\(g\.src\) \? g\.src : null;/,
+    'E5e: imageView() 的 href 必須經 isOfficialImgUrl 白名單');
   assert.match(src, /a\.rel = 'noopener noreferrer'/);
   // 白名單常數只能有一份（search.js）。app.js 自己寫死 origin 就是漂移的起點。
   assert.ok(!/mcp\.fda\.gov\.tw/.test(src), 'E5e: app.js 內出現硬編的圖檔 origin');
@@ -282,7 +287,8 @@ test('E-img 圖片一律 lazy＋帶內容版本，且失敗時換 placeholder �
   const src = read('app.js');
   assert.match(src, /img\.loading = 'lazy'/);
   assert.match(src, /img\.decoding = 'async'/);
-  assert.match(src, /\?v=\$\{g\.sha256\.slice\(0, 8\)\}/, 'E-img: 圖片 URL 未帶內容版本（D10.1）');
+  // v1.14：URL 組裝移到 search.js 的 imgUrl()／imageView()，功能性斷言在 contract.test.mjs E14
+  assert.match(read('search.js'), /\?v=\$\{g\.sha256\.slice\(0, 8\)\}/, 'E-img: 圖片 URL 未帶內容版本（D10.1）');
   const errHandlers = [...src.matchAll(/addEventListener\('error'/g)];
   assert.equal(errHandlers.length, 2, 'E-img: 卡片與詳細頁都必須有 onerror fallback');
   assert.ok(src.includes('官方暫無可用圖片'));
@@ -545,4 +551,20 @@ test('E13 連寫級（D40）：分區排在包含級之後、卡片標示「連�
   assert.match(html, /id="imprint"[^>]*placeholder="例如 10、APO、M 40、FYT061"/, 'E13: placeholder 文案');
   // app.js 不得自己實作連寫索引
   assert.ok(!/\.join\(''\)/.test(src), "E13: app.js 疑似自行串接 token（join('')）");
+});
+
+test('E14c 列表與詳情都經 imageView() 取圖，不得自行以 imgs[0]／imgUrl 組（D41.7）', () => {
+  const src = stripComments(read('app.js'));
+  assert.equal([...src.matchAll(/imageView\(item, imagesComplete\)/g)].length, 3,
+    'E14c: thumb()、card() 加註、詳情三處都必須經 imageView()');
+  assert.ok(!/imgs\[0\]/.test(src), 'E14c: app.js 不得直接取 imgs[0]（第一張延後時會顯示錯的縮圖）');
+  assert.ok(!/imgUrl\(/.test(src), 'E14c: app.js 不得自行組圖片 URL');
+  assert.ok(!/\.sha256/.test(src), 'E14c: app.js 不得自行以 sha256 判斷有沒有圖（延後判定須先於 sha256）');
+  // 圖片 src 只能來自 imageView 給的 url，且只在 kind === 'img' 的分支
+  const assigns = [...src.matchAll(/img\.src = ([^;]+);/g)].map((m) => m[1]);
+  assert.deepEqual(assigns.sort(), ['shot.url', 'v.url'], `E14c: img.src 來源不符：${assigns}`);
+  assert.match(src, /if \(shot\.kind !== 'img'\)/);
+  assert.match(src, /if \(v\.kind !== 'img'\)/);
+  assert.match(src, /deferred: '圖片待補'/, 'E14g: 延後文案');
+  assert.match(src, /張圖片待補/, 'E14d: 卡片加註');
 });

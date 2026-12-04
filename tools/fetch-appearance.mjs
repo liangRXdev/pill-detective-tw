@@ -286,6 +286,34 @@ export function carryHashes(items, prevItems) {
  */
 export const isSha256 = (v) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 
+/** D41.2 整份 manifest 的延後上限（使用者裁決 Q2）。與 `fetch-images.py` 的 `DEFER_MAX` 同值 */
+export const DEFER_MAX = 20;
+
+/**
+ * D41.3 階段 C（一般已發布）的逐圖狀態。合法回 `null`，否則回違反描述。
+ *
+ * 只有兩種合法狀態：
+ *   ① 完整鏡像：合法 sha256＋正整數 src_bytes、**沒有** `deferred` 欄位
+ *   ② 延後：`deferred: true`＋`sha256: null`＋`src_bytes: null`
+ *
+ * 單純「有 deferred 就豁免」會放行 `deferred: true` 配合法 sha256、或 `deferred: false`
+ * 這類組合——前者讓前端以為有圖卻沒驗內容，後者每週製造假 diff（驗收 C29b）。
+ * `--publish` 與 `verify-data.mjs` 共用這一條，避免兩邊對「哪些 null 可以發布」各說各話。
+ */
+export function imgStateError(g) {
+  if ('deferred' in g) {
+    if (g.deferred !== true) return `deferred 只允許 true，實際 ${JSON.stringify(g.deferred)}`;
+    if (g.sha256 !== null) return `延後圖的 sha256 必須是 null，實際 ${JSON.stringify(g.sha256)}`;
+    if (g.src_bytes !== null) return `延後圖的 src_bytes 必須是 null，實際 ${JSON.stringify(g.src_bytes)}`;
+    return null;
+  }
+  if (!isSha256(g.sha256)) return `sha256 格式不合法：${JSON.stringify(g.sha256)}`;
+  if (!Number.isInteger(g.src_bytes) || g.src_bytes <= 0) {
+    return `缺 src_bytes（D14 的 HEAD 掃描會跳過它）：${JSON.stringify(g.src_bytes)}`;
+  }
+  return null;
+}
+
 /**
  * 建立可先行上線的 metadata-only 快照。
  *
@@ -377,8 +405,24 @@ async function main() {
   if (argv.includes('--publish')) {
     if (!fs.existsSync(stagingPath)) die(`找不到 ${path.relative(ROOT, stagingPath)}，沒有可發布的候選版本`);
     const staged = JSON.parse(fs.readFileSync(stagingPath, 'utf8'));
-    const missing = staged.items.flatMap((it) => it.imgs).filter((g) => !isSha256(g.sha256));
-    if (missing.length) die(`還有 ${missing.length} 張圖片未完成，不可切換（先跑 fetch-images）`);
+    // D41.3：產物必須符合階段 C——每張圖只能是「完整鏡像」或「延後」。
+    // 取代 v1.13 的「任何非法 sha256 一律拒絕」：延後圖的 null 是刻意的，其他 null 仍是未完成。
+    const bad = [];
+    let deferredCount = 0;
+    for (const it of staged.items) {
+      for (const g of it.imgs) {
+        const e = imgStateError(g);
+        if (e) bad.push(`${it.id} ${g.file}：${e}`);
+        else if (g.deferred === true) deferredCount++;
+      }
+    }
+    if (bad.length) {
+      die(`還有 ${bad.length} 張圖片未完成或狀態不合法，不可切換（先跑 fetch-images）：${bad.slice(0, 10).map((b) => `\n    ${b}`).join('')}`);
+    }
+    // D41.2：獨立再擋一次延後上限——不能只靠 fetch-images 的約定（同 images_bytes 的理由）
+    if (deferredCount > DEFER_MAX) {
+      die(`延後 ${deferredCount} 張，超過上限 ${DEFER_MAX}；大量延後代表來源異常，不可切換`);
+    }
     // `images_complete=true` 配 `images_bytes` 未計，是 2026-08-15 那次週更真的發布出去的組合
     // （fetch-images 在待處理 0 張時早退，跳過重算）。雜湊齊全證明的是每一張都處理過，
     // 證明不了收尾跑完——所以這裡要獨立擋一次，否則修完早退還是只剩約定在守。

@@ -9,14 +9,22 @@
     uv run tools/fetch-images.py [--in data/appearance.json.staging]
                                  [--limit N] [--workers 8]
                                  [--verify-all] [--batch k/n]
+                                 [--defer-large] [--report PATH]
 
-刻意鏡像而非外連（D10）：官方原圖中位 1.5 MB、最大 18 MB，`?c=` 無縮圖參數，
+刻意鏡像而非外連（D10）：官方原圖中位 1.5 MB、最大 18 MB（2026-08 抽樣；2026-11 已見 36–41 MB），`?c=` 無縮圖參數，
 且無 ETag／Last-Modified、`Cache-Control: private` —— 單頁 20 張約 68 MB，
 行動優先的臨床現場工具不能這樣做。
 
 失敗紀律（全有全無）：暫時性下載失敗**不得**用「把該張剔除」吸收——
 那會讓圖片因網路問題無聲消失，而縮水後的數字會變成下次比較的新基線。
 重試 3 次仍失敗即整批中止，manifest 不回寫。
+
+**唯一例外：D41 大圖延後（v1.14）**。GitHub runner 抓 TFDA 36–41 MB 的原圖已觀察到
+反覆在中途被切斷（不支援 Range，重試與續傳都無效），那不是暫時性失敗。
+只有帶 `--defer-large`（只有 workflow 帶）、**三次嘗試每一次**都是連線中斷類、
+且 HEAD 長度落在 [8 MiB, 64 MiB] 的圖，才標為 `deferred: true` 延後，其餘照常發布。
+任何一次出現 HTTP 非 200／0 bytes／超限／解碼失敗，照舊整批中止（裁決順序見 `classify()`）。
+整份 manifest 的延後數 > 20 也中止——大量延後代表來源異常，不是幾張大圖。
 
 **零位元組必須視為失敗**：來源對不存在的圖回 HTTP 200 + 0 bytes，不是 404。
 只看 status code 會把空回應當成成功，寫出一個 0 byte 的檔案。
@@ -49,6 +57,7 @@ import random
 import re
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -66,6 +75,11 @@ TIMEOUT = 60
 BUDGET_BYTES = 200 * 1024 * 1024          # D9，與 verify-data 同值
 MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024     # D9 下載大小上限
 UA = "pill-detective-tw/1.0 (+https://github.com/liangRXdev)"
+
+# D41：大圖延後補抓
+DEFER_MIN_BYTES = 8 * 1024 * 1024          # 8 MiB = 8,388,608 bytes（使用者裁決 Q1）
+DEFER_MAX = 20                             # 整份 manifest 的延後上限（使用者裁決 Q2）
+CHUNK = 64 * 1024
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _print_lock = threading.Lock()
@@ -107,23 +121,136 @@ def head_length(url: str) -> int | None:
     return None
 
 
-def download(url: str) -> bytes:
-    """下載原圖，重試 RETRIES 次。全部失敗則拋出。"""
-    last: Exception | None = None
-    for _ in range(RETRIES):
-        try:
-            r = requests.get(url, timeout=TIMEOUT, headers={"User-Agent": UA})
+# D41.1：連線中斷類。只有這三種可能被延後，其餘一律是不可延後的失敗。
+# `ChunkedEncodingError` 包住 urllib3 的 `IncompleteRead`（2026-11 實測的那一種）；
+# 讀取途中的逾時，requests 會包成 `ConnectionError`，連線階段的逾時則是 `Timeout`。
+INTERRUPT_TYPES = (
+    requests.exceptions.ChunkedEncodingError,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+)
+
+
+def _fmt_read(n: int | None) -> str:
+    return "連線未建立" if n is None else f"{n:,} bytes"
+
+
+class DownloadError(RuntimeError):
+    """
+    三次嘗試全部失敗。`attempts` 逐次記錄失敗型態與量測，供 D41 分類與報告。
+
+    每一筆：`{"kind": "interrupt"|"fatal", "error": str,
+              "bytes_read": int|None, "elapsed_s": float}`
+    `bytes_read` 為 `None` 代表**連線未建立**（還沒拿到回應就失敗）——
+    不得以 0 代替未知，0 是「拿到回應但一個 byte 都沒收到」的實測值。
+    """
+
+    def __init__(self, attempts: list[dict]):
+        self.attempts = attempts
+        detail = "；".join(
+            f"第{i + 1}次 {a['error']}（已讀 {_fmt_read(a['bytes_read'])}，{a['elapsed_s']:.1f} 秒）"
+            for i, a in enumerate(attempts))
+        super().__init__(f"重試 {len(attempts)} 次仍失敗：{detail}")
+
+
+def _partial_bytes(e: BaseException) -> int | None:
+    """
+    從例外鏈裡找 urllib3 `IncompleteRead.partial`（**已讀總 bytes**）。
+
+    `iter_content` 斷在 chunk 中間時，那一段不完整的 chunk 不會交給呼叫端，
+    自己累計的數字會少算最多一個 chunk——驗證「固定秒數被切斷」的推論要的是準確值。
+    """
+    seen: set[int] = set()
+    stack: list[object] = [e]
+    while stack:
+        x = stack.pop()
+        if id(x) in seen:
+            continue
+        seen.add(id(x))
+        p = getattr(x, "partial", None)
+        if isinstance(p, int) and not isinstance(p, bool):
+            return p
+        if isinstance(x, BaseException):
+            stack.extend(a for a in x.args if isinstance(a, BaseException))
+            for nxt in (x.__cause__, x.__context__):
+                if nxt is not None:
+                    stack.append(nxt)
+    return None
+
+
+def _attempt(url: str) -> tuple[bytes | None, dict | None]:
+    """單次下載。成功回 (位元組, None)；失敗回 (None, 該次紀錄)。"""
+    t0 = time.monotonic()
+    got: int | None = None
+    try:
+        with requests.get(url, timeout=TIMEOUT, headers={"User-Agent": UA}, stream=True) as r:
+            got = 0
             if r.status_code != 200:
-                raise RuntimeError(f"HTTP {r.status_code}")
+                return None, {"kind": "fatal", "error": f"HTTP {r.status_code}",
+                              "bytes_read": 0, "elapsed_s": time.monotonic() - t0}
+            cl = r.headers.get("Content-Length")
+            if cl is not None and cl.isdigit() and int(cl) > MAX_DOWNLOAD_BYTES:
+                return None, {"kind": "fatal", "error": f"回應 {int(cl)} bytes 超出上限 {MAX_DOWNLOAD_BYTES}",
+                              "bytes_read": 0, "elapsed_s": time.monotonic() - t0}
+            buf = io.BytesIO()
+            for chunk in r.iter_content(CHUNK):
+                got += len(chunk)
+                if got > MAX_DOWNLOAD_BYTES:
+                    return None, {"kind": "fatal", "error": f"回應超過 {MAX_DOWNLOAD_BYTES} bytes 上限",
+                                  "bytes_read": got, "elapsed_s": time.monotonic() - t0}
+                buf.write(chunk)
             # 來源對不存在的圖回 200 + 0 bytes（實測）。只看 status 會靜默寫出空檔。
-            if not r.content:
-                raise RuntimeError("空回應（HTTP 200 但 0 bytes）")
-            if len(r.content) > MAX_DOWNLOAD_BYTES:
-                raise RuntimeError(f"回應 {len(r.content)} bytes 超出上限 {MAX_DOWNLOAD_BYTES}")
-            return r.content
-        except Exception as e:  # noqa: BLE001 — 任何失敗都要重試
-            last = e
-    raise RuntimeError(f"重試 {RETRIES} 次仍失敗：{last}")
+            if got == 0:
+                return None, {"kind": "fatal", "error": "空回應（HTTP 200 但 0 bytes）",
+                              "bytes_read": 0, "elapsed_s": time.monotonic() - t0}
+            return buf.getvalue(), None
+    except INTERRUPT_TYPES as e:
+        partial = _partial_bytes(e)
+        if got is not None and partial is not None:
+            got = max(got, partial)
+        return None, {"kind": "interrupt", "error": f"{type(e).__name__}: {e}",
+                      "bytes_read": got, "elapsed_s": time.monotonic() - t0}
+    except Exception as e:  # noqa: BLE001 — 其他一律不可延後
+        return None, {"kind": "fatal", "error": f"{type(e).__name__}: {e}",
+                      "bytes_read": got, "elapsed_s": time.monotonic() - t0}
+
+
+def download(url: str) -> bytes:
+    """下載原圖，重試 RETRIES 次。全部失敗則拋出 `DownloadError`（逐次紀錄在 `.attempts`）。"""
+    attempts: list[dict] = []
+    for _ in range(RETRIES):
+        raw, rec = _attempt(url)
+        if raw is not None:
+            return raw
+        attempts.append(rec)
+    raise DownloadError(attempts)
+
+
+def classify(attempts: list[dict], head_len: int | None, defer_large: bool) -> str | None:
+    """
+    D41.1 的裁決。回傳 `None` ＝ 可延後；否則回傳**不可延後的理由**（呼叫端據此中止）。
+
+    順序就是規格的優先順序，先命中者決定：
+      1. 任一次嘗試出現不可延後的失敗（HTTP 非 200、0 bytes、超限、其他）
+      2. HEAD 長度 > 64 MiB（超限優先於延後）
+      3. HEAD 問不出長度、或 < 8 MiB
+      4. 未帶 --defer-large
+      5. 三次皆連線中斷類 → 延後
+
+    **只看最後一次例外是錯的**：「500→500→Timeout」會被誤判為可延後，
+    等於把明定不得放寬的 HTTP 錯誤吸收掉（驗收 C27d）。
+    """
+    if not attempts or any(a["kind"] != "interrupt" for a in attempts):
+        return "有不可延後的失敗（HTTP 非 200／0 bytes／超限／其他）"
+    if head_len is not None and head_len > MAX_DOWNLOAD_BYTES:
+        return f"HEAD 長度 {head_len:,} 超出上限 {MAX_DOWNLOAD_BYTES:,}"
+    if head_len is None:
+        return "HEAD 問不出 Content-Length，無法確認是大圖"
+    if head_len < DEFER_MIN_BYTES:
+        return f"HEAD 長度 {head_len:,} 小於延後門檻 {DEFER_MIN_BYTES:,}（小圖中斷代表來源或網路真的出問題）"
+    if not defer_large:
+        return "未帶 --defer-large（本機補抓一律嚴格）"
+    return None
 
 
 def to_webp(raw: bytes) -> bytes:
@@ -215,13 +342,34 @@ def needs_fetch(img: dict, verify_all: bool) -> bool:
     return not (isinstance(img.get("src_bytes"), int) and img["src_bytes"] > 0)
 
 
-def process(img: dict, verify_all: bool) -> tuple[str, tuple[str, int] | None, str | None]:
-    """回傳 (file, (sha256, src_bytes), error)。已存在且雜湊已知時跳過。"""
+def process(img: dict, verify_all: bool, defer_large: bool = False
+            ) -> tuple[str, tuple[str, int] | None, str | None, dict | None]:
+    """
+    回傳 (file, (sha256, src_bytes), error, deferred)。已存在且雜湊已知時跳過。
+
+    `deferred` 非 None ＝ 這張依 D41 延後：內容是本次的量測報告（不寫進 manifest）。
+    """
     dest = ROOT / "data" / img["file"]
     try:
         if dest.exists() and is_sha256(img.get("sha256")) and img.get("src_bytes") and not verify_all:
-            return img["file"], (img["sha256"], img["src_bytes"]), None
-        raw = download(img["src"])
+            return img["file"], (img["sha256"], img["src_bytes"]), None, None
+        try:
+            raw = download(img["src"])
+        except DownloadError as e:
+            # 不是三次皆中斷就不必多發 HEAD：結果必定是中止
+            all_interrupt = all(a["kind"] == "interrupt" for a in e.attempts)
+            if all_interrupt and not defer_large:
+                # 結果與 classify() 第 4 條相同（中止），但沒問 HEAD 就不能報「問不出長度」
+                reason = "未帶 --defer-large（本機補抓一律嚴格）"
+            else:
+                head_len = head_length(img["src"]) if all_interrupt else None
+                reason = classify(e.attempts, head_len, defer_large)
+            if reason is None:
+                return img["file"], None, None, {
+                    "file": img["file"], "src": img["src"],
+                    "content_length": head_len, "attempts": e.attempts,
+                }
+            return img["file"], None, f"{e}　→ 不可延後：{reason}", None
         webp = to_webp(raw)
         digest = hashlib.sha256(webp).hexdigest()
         # 內容未變且檔案已在，不重寫（維持 git 冪等）。
@@ -229,13 +377,13 @@ def process(img: dict, verify_all: bool) -> tuple[str, tuple[str, int] | None, s
         if dest.exists() and img.get("sha256") == digest:
             if verify_all:
                 verify_asset(dest)
-            return img["file"], (digest, len(raw)), None
+            return img["file"], (digest, len(raw)), None, None
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(webp)
         verify_asset(dest)          # 新抓的每一張都驗，成本只有一次解碼
-        return img["file"], (digest, len(raw)), None
+        return img["file"], (digest, len(raw)), None, None
     except Exception as e:  # noqa: BLE001
-        return img["file"], None, str(e)
+        return img["file"], None, str(e), None
 
 
 def probe_exceptions() -> list[str]:
@@ -272,6 +420,10 @@ def main() -> int:
     ap.add_argument("--sample", type=int, default=100, help="--freshness 的抽樣張數")
     ap.add_argument("--batch", default=None, metavar="k/n",
                     help="分批執行第 k 批（共 n 批）。給 --verify-all 這種全量作業用")
+    ap.add_argument("--defer-large", action="store_true",
+                    help="D41：大圖三次皆連線中斷時延後而非中止（只有 workflow 帶；本機補抓不要帶）")
+    ap.add_argument("--report", default=None, metavar="PATH",
+                    help="D41：把本次延後清單與量測寫成 JSON（給通知步驟用，不寫進 manifest）")
     args = ap.parse_args()
 
     manifest = ROOT / args.inp
@@ -326,17 +478,25 @@ def main() -> int:
     IMG_DIR.mkdir(parents=True, exist_ok=True)
     results: dict[str, tuple[str, int]] = {}
     failures: list[tuple[str, str]] = []
+    deferred: dict[str, dict] = {}
     done = 0
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        for file, got, err in pool.map(lambda g: process(g, args.verify_all), todo):
+        for file, got, err, dfr in pool.map(lambda g: process(g, args.verify_all, args.defer_large), todo):
             done += 1
             if err:
                 failures.append((file, err))
+            elif dfr is not None:
+                deferred[file] = dfr
             else:
                 results[file] = got
             if done % 100 == 0 or done == len(todo):
-                log(f"  {done:,}/{len(todo):,}  成功 {len(results):,}  失敗 {len(failures):,}")
+                log(f"  {done:,}/{len(todo):,}  成功 {len(results):,}  延後 {len(deferred):,}  失敗 {len(failures):,}")
+
+    for d in deferred.values():
+        log(f"  ⏸ 延後 {d['file']}（HEAD {d['content_length']:,} bytes）")
+        for i, a in enumerate(d["attempts"]):
+            log(f"      第{i + 1}次 {a['error']}　已讀 {_fmt_read(a['bytes_read'])}　{a['elapsed_s']:.1f} 秒")
 
     if failures:
         log(f"\n✖ {len(failures)} 張下載/轉檔失敗，整批中止（不得用剔除該張吸收）")
@@ -358,15 +518,38 @@ def main() -> int:
         return 1
 
     by_file = {g["file"]: g for it in payload["items"] for g in it["imgs"]}
+    id_of = {g["file"]: it["id"] for it in payload["items"] for g in it["imgs"]}
+
+    # D41.2：上限以**整份 manifest** 計算——本次新延後的，加上本次沒處理到、仍掛著 deferred 的
+    #（正常情況下延後圖 sha256 為 null，一定在 todo 裡；--limit／--batch 時才會有沒處理到的）
+    still = {f for f, g in by_file.items() if g.get("deferred") is True and f not in results}
+    total_deferred = len(still | set(deferred))
+    if total_deferred > DEFER_MAX:
+        log(f"\n✖ 整份 manifest 延後 {total_deferred} 張，超過上限 {DEFER_MAX}，整批中止")
+        log("  大量延後代表來源異常，不是幾張大圖。manifest 未回寫。")
+        return 1
+
     for file, (digest, src_len) in results.items():
         by_file[file]["sha256"] = digest
         by_file[file]["src_bytes"] = src_len
+        # D41.4：抓到即移除延後標記。不移除的話，verify 會看到「deferred 配合法 sha256」而拒絕
+        by_file[file].pop("deferred", None)
+    for file in deferred:
+        by_file[file]["sha256"] = None
+        by_file[file]["src_bytes"] = None
+        by_file[file]["deferred"] = True
     payload["meta"]["images_bytes"] = total
     manifest.write_text(json.dumps(payload, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
+    if args.report:
+        report = [{**d, "id": id_of[f]} for f, d in sorted(deferred.items())]
+        Path(args.report).write_text(json.dumps({"deferred": report}, ensure_ascii=False, indent=1) + "\n",
+                                     encoding="utf-8")
+
     filled = sum(1 for g in by_file.values() if is_sha256(g.get("sha256")))
     log(f"\n✓ 完成。資產 {len(list(IMG_DIR.glob('*.webp'))):,} 張 / {total / 1024 / 1024:.1f} MB，"
-        f"manifest 已填雜湊 {filled:,}/{len(by_file):,}")
+        f"manifest 已填雜湊 {filled:,}/{len(by_file):,}"
+        + (f"，延後 {total_deferred} 張待本機補抓（D41）" if total_deferred else ""))
     if recovered:
         log(f"  ⚠ 另有 {len(recovered)} 筆例外待人工撤銷（見上）")
     return 0
