@@ -421,7 +421,13 @@ def main() -> int:
     _f, _g, err, dfr = run_process(seq(BIG, "trunc-trunc-trunc", "b-eq"))
     check(dfr is not None, "C27b: 剛好 8,388,608 bytes 應延後")
     _f, _g, err, dfr = run_process(seq(FI.MAX_DOWNLOAD_BYTES + 1, "trunc-trunc-trunc", "b-over"))
-    check(dfr is None and err and "超出上限" in err, f"C27b: HEAD > 64 MiB 即使三次皆中斷也應中止（{err}）")
+    check(dfr is None and err and "超出上限" in err, f"C27b: HEAD > 128 MiB 即使三次皆中斷也應中止（{err}）")
+    # C27h（v1.15）：上限 128 MiB；2026-12-14 實況 88,008,460 bytes 三次皆中斷 → 延後而非超限中止
+    check(FI.MAX_DOWNLOAD_BYTES == 128 * 1024 * 1024, f"C27h: MAX_DOWNLOAD_BYTES 應為 128 MiB（{FI.MAX_DOWNLOAD_BYTES}）")
+    _f, _g, err, dfr = run_process(seq(88_008_460, "trunc-trunc-trunc", "h-88mb"))
+    check(dfr is not None and err is None, f"C27h: 88,008,460 bytes 三次皆中斷應延後（{err}）")
+    _f, _g, err, dfr = run_process(seq(FI.MAX_DOWNLOAD_BYTES, "trunc-trunc-trunc", "h-eq"))
+    check(dfr is not None and err is None, f"C27h: 剛好 128 MiB 應延後（{err}）")
 
     # C27c：HEAD 問不出長度
     for length in ("nohead", "nolen"):

@@ -1,6 +1,6 @@
-# 藥丸偵探 Pill Detective TW — 台灣藥品外觀搜尋　規劃文件 v1.14
+# 藥丸偵探 Pill Detective TW — 台灣藥品外觀搜尋　規劃文件 v1.15
 
-- 修訂時間：2026-12-04（最新 v1.14 為大圖延後補抓（D41）；v1.2 依 `plan-verdict-2.md`，v1.3–v1.11 為實作階段裁決，v1.12 為 2026-10 覆審修正，v1.13 為 H1 刻字連寫（D40）。修訂紀錄見 §14）
+- 修訂時間：2026-12-15（最新 v1.15 為圖片下載上限 64→128 MiB；v1.14 為大圖延後補抓（D41）；v1.2 依 `plan-verdict-2.md`，v1.3–v1.11 為實作階段裁決，v1.12 為 2026-10 覆審修正，v1.13 為 H1 刻字連寫（D40）。修訂紀錄見 §14）
 - repo：https://github.com/liangRXdev/pill-detective-tw （GitHub Pages 靜態站）
 - 資料源：衛生福利部食品藥物管理署 Open Data「藥品外觀資料集」（opendata infoId=42）
 - 姊妹專案：`TFDA-drug-id-quiz`（藥品辨識王，同一資料源，已上線）
@@ -324,6 +324,7 @@ TFDA 未定義兩欄的面向語意。卡片與詳細頁一律標「標註一」
   - **唯一例外（D41，v1.14）**：≥ 8 MiB 的圖三次皆連線中斷時可標為 `deferred` 延後，其餘照常發布；其他所有失敗型態照舊中止
 - **下載限制**：來源與圖片皆設連線／讀取 timeout、限制 redirect 次數、
   設回應大小上限；逾時或超限視同失敗，走既有重試與中止路徑
+  - **v1.15**：圖片下載上限 `MAX_DOWNLOAD_BYTES` 64 → **128 MiB**（來源 ZIP 的 64 MiB 上限不變）
 - **併發**：workflow 以 `concurrency` 群組限制同一 branch 僅一個資料更新在跑，
   後到者取消（不自建 lock 檔）
 
@@ -766,7 +767,7 @@ touch target ≥ 44 × 44 px；**只有搜尋列 sticky，條件面板隨頁捲�
 | **C16** | 部分符合區（D17）：單 token 查詢的部分符合區恆為 0；多 token 查詢時逐筆斷言「至少一中、非全中」；**零命中者不得出現在任何區**；且既有三級與未提供區的數字不變 |
 | **C15** | 季度新鮮度檢查（D14）：（a）HEAD 取得正確 `Content-Length`；非 200 或缺標頭一律回 `None`；（b）長度與 `src_bytes` 不同 → 列為官方換圖；（c）**問不出長度 → 列為需人工確認，不得當成沒變**；（d）無 `src_bytes` 基準者跳過而非誤報；（e）抽樣深驗抓得到「長度相同但內容已改寫」；（f）**freshness 模式不得寫入任何檔案**；（g）例外清單中的 URL 仍被探測，恢復者產生警告而**非中止** |
 | **C15b** | `needs_fetch` 的基準補齊：`sha256` 合法但缺 `src_bytes`（或為 0）時**必須重抓**，否則那一張會永久落在 HEAD 掃描的死角 |
-| **C27** | **延後分類（D41.1）**<br>（a）三種允許例外（`ChunkedEncodingError`、`ConnectionError`、`Timeout`）**各有一組**「≥ 8 MiB、三次皆該例外」→ 延後的成功案例<br>（b）邊界：`Content-Length` = 8,388,607 → 中止；= 8,388,608 → 延後；> 64 MiB → 中止（即使三次皆連線中斷）<br>（c）HEAD 失敗、缺 `Content-Length` → 中止<br>（d）**混合重試歷程**：「500→500→Timeout」「Timeout→0 bytes→Timeout」「Timeout→Timeout→解碼失敗」皆中止；另**直接**對 `classify()` 斷言混合歷程在 HEAD 合法時仍不可延後（`process()` 另有一道檢查，只從它測會讓「只看最後一次」的 classify 存活）<br>（e）未帶 `--defer-large` 的同條件 → 中止<br>（f）**同批混合**：正常圖＋可延後圖＋一張不可延後失敗 → 整批中止、manifest 未回寫、未發布<br>（g）成功延後時，逐筆核對**全部 id、每筆來源圖數量與順序**與輸入相同（證明延後沒有剔除記錄或圖項）；連線未建立的案例 `bytes_read` 為 `null` 而非 0 |
+| **C27** | **延後分類（D41.1）**<br>（a）三種允許例外（`ChunkedEncodingError`、`ConnectionError`、`Timeout`）**各有一組**「≥ 8 MiB、三次皆該例外」→ 延後的成功案例<br>（b）邊界：`Content-Length` = 8,388,607 → 中止；= 8,388,608 → 延後；> 128 MiB → 中止（即使三次皆連線中斷；v1.15 前為 64 MiB）<br>（c）HEAD 失敗、缺 `Content-Length` → 中止<br>（d）**混合重試歷程**：「500→500→Timeout」「Timeout→0 bytes→Timeout」「Timeout→Timeout→解碼失敗」皆中止；另**直接**對 `classify()` 斷言混合歷程在 HEAD 合法時仍不可延後（`process()` 另有一道檢查，只從它測會讓「只看最後一次」的 classify 存活）<br>（e）未帶 `--defer-large` 的同條件 → 中止<br>（f）**同批混合**：正常圖＋可延後圖＋一張不可延後失敗 → 整批中止、manifest 未回寫、未發布<br>（g）成功延後時，逐筆核對**全部 id、每筆來源圖數量與順序**與輸入相同（證明延後沒有剔除記錄或圖項）；連線未建立的案例 `bytes_read` 為 `null` 而非 0<br>（h）**v1.15**：`MAX_DOWNLOAD_BYTES` = 128 MiB；HEAD 88,008,460（2026-12-14 實況）與恰 128 MiB、三次皆中斷 → 延後 |
 | **C28** | **延後上限（D41.2）**<br>（a）整份 manifest 20 張延後＋其餘完整鏡像 → fetch-images 與 `--publish` 皆成功，逐圖核對狀態符合階段 C（**完整發布成功對照**）<br>（b）21 張 → fetch-images 中止且 manifest 未回寫<br>（c）「前幾週沿用 15 張＋本次新延後 6 張」→ 中止（證明以整份計算）<br>（d）手改 staging 塞入 21 張 `deferred`、其餘守門全部合法 → `--publish` 拒絕，**拒絕訊息指明超限**，staging 仍在、正式 `appearance.json` 位元組不變 |
 | **C29** | **狀態契約與 provenance（D41.3、D41.4）**<br>（a）合法延後圖在「檔案不存在」「殘留舊檔」兩種情境，verify 與 `contractErrors()` 皆通過<br>（b）**以同一合法案例為基底，各只改一處，verify 皆須拒絕**（其中 `deferred: false`、`deferred: true` 配合法 sha256、延後圖 `src_bytes` 非 null 三項，`contractErrors()` 也須拒絕；前端契約刻意不驗非延後圖的 sha256，以免單張壞圖讓全站 fail-closed）：`file` 命名空間錯誤；`src` 換成相鄰記錄的 src；來源圖順序調換；來源圖數量少一張；`src_bytes` 非 null；`deferred: false`；`deferred: true` 配合法 sha256；缺 `deferred` 卻 sha256 為 null（階段 C）<br>（c）混合資料中，非延後圖的缺檔與 hash 不符**仍須拒絕**<br>（d）**正向對照**：D23 階段 B 的合法資料（無 `src_bytes`、無 `deferred`）通過 `contractErrors()`；一般階段 C 的合法資料通過<br>（e）**生命週期**：同一圖「延後 → 下週再延後（位元組與上週相同）→ 補抓成功（移除 `deferred`、填入實算 sha256 與 `src_bytes`）→ 來源未變再跑一次（位元組相同）」<br>（f）`image-exceptions.json` 位元組不變（沿用 C13e） |
 | **C30** | **通知（D41.6）**<br>（a）issue 列出的 `id＋src` 集合**完全等於**剛 push 的 `appearance.json` 中 `deferred: true` 的集合（不多不少）<br>（b）量測值等於注入的已知值（不得為固定 0）<br>（c）有開著的 issue → 更新同一個，不新建；重跑兩次仍只有一個<br>（d）只有已關閉的舊 issue → 建新的，不重開<br>（e）deferred 清空且有開著的 issue → 關閉，留言分列「已補齊」「來源已移除」與「仍無完整鏡像」（圖還在但無合法 sha256；不得併入前兩類）<br>（f）資料 push 失敗 → 待補 issue 不被更新或關閉<br>（g）push 成功但通知 API 失敗 → workflow 紅燈，失敗 issue 文案為「資料已發布」版本，**不含**「維持上一版」<br>（h）C18 權限掃描仍涵蓋 `issues: write`（輔助，不能代替 a–g） |
@@ -881,6 +882,22 @@ CLAUDE.md / README.md / LICENSE / .gitignore / package.json
 
 ## 14. 修訂紀錄
 
+### v1.14 → v1.15（圖片下載上限 64 → 128 MiB，2026-12-15）
+
+起因：2026-12-14 週更因兩張新藥原圖超過 `MAX_DOWNLOAD_BYTES`（64 MiB）整批中止，新增 40 筆未發布。
+
+- 兩張皆 10368×7776 RGBA PNG：銳法偲膠囊 4.5 mg（衛部藥輸字第029251號，88,008,460 bytes）、6 mg（衛部藥輸字第029252號，88,891,536 bytes）
+- D41.1 裁決順序第 2 條「超限優先於延後」使其無法延後；`image-exceptions.json` 僅限 0 bytes 永久壞圖（C13），亦不適用
+- 本機實測（2026-12-15）同樣約 7.8 MB 後停滯，不只 runner
+
+**決策（使用者裁決）**：`MAX_DOWNLOAD_BYTES` 64 → **128 MiB**；D41.1 的延後上限隨之為 128 MiB。來源 ZIP 的 `MAX_RESPONSE_BYTES`（64 MiB）不變。
+
+- 預期效果：runner 上三次皆中斷 → 標 `deferred`，其餘照常發布；前端顯示「圖片待補」＋官方原圖連結（D41.7 既有行為），每週自動重試
+- **未採納**：新增「只給連結」狀態——需同時改 manifest 狀態契約、`verify-data`、前端契約（重走 D41.3／C29），且不會自動重試；D41 延後已提供同等的使用者可見結果
+- **已知限制**：88 MB 原圖在手機上點連結實際上不可用（下載可能需數分鐘或中斷），對使用者等同無圖，只能依刻字／顏色／外形辨識；此為來源問題，任何方案皆同
+- 記憶體：80.6 MP RGBA 解碼約 320 MB，低於 Pillow 預設 decompression bomb 警告門檻（約 89.5 MP）
+- 驗收：C27b 邊界改為 128 MiB；新增 C27h（常數＝128 MiB、88,008,460 與恰 128 MiB 三次皆中斷 → 延後）
+
 ### v1.13 → v1.14（大圖延後補抓，2026-12-04）
 
 起因：2026-11-23、11-30 週更連兩週因 TFDA 大圖在 runner 上 `IncompleteRead` 整批中止，整週資料未更新。
@@ -895,14 +912,14 @@ CLAUDE.md / README.md / LICENSE / .gitignore / package.json
 
 1. 以 `--defer-large` 執行（**只有 workflow 帶**；本機預設嚴格，失敗照舊中止）
 2. **三次嘗試每一次**都是連線中斷類例外：`requests.exceptions.ChunkedEncodingError`（含 `IncompleteRead`）、`requests.exceptions.ConnectionError`、`requests.exceptions.Timeout`
-3. 該圖 HEAD 取得 `Content-Length`，且 **≥ 8 MiB（8,388,608 bytes）** 並 **≤ `MAX_DOWNLOAD_BYTES`（64 MiB）**
+3. 該圖 HEAD 取得 `Content-Length`，且 **≥ 8 MiB（8,388,608 bytes）** 並 **≤ `MAX_DOWNLOAD_BYTES`（128 MiB；v1.15 前為 64 MiB）**
 
 **裁決優先順序**（由上往下，先命中者決定）：
 
 | 順序 | 情況 | 結果 |
 |---|---|---|
 | 1 | 任一次嘗試出現**不可延後**的失敗（HTTP 非 200、200＋0 bytes、回應超過上限、解碼失敗） | **中止**（不論其他嘗試是什麼） |
-| 2 | HEAD 的 `Content-Length` > 64 MiB | **中止**（超限優先於延後） |
+| 2 | HEAD 的 `Content-Length` > 128 MiB | **中止**（超限優先於延後） |
 | 3 | HEAD 失敗、缺 `Content-Length`、或 < 8 MiB | **中止** |
 | 4 | 未帶 `--defer-large` | **中止** |
 | 5 | 三次皆連線中斷類 | **延後** |
