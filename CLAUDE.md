@@ -69,9 +69,10 @@ grep -o "C[0-9][0-9]*" .ai-review/plan.md | sort -u -V | tail -5
 | 圖檔主機**無 CORS**、**無 ETag／Last-Modified**、`Cache-Control: private` | 圖片不可進 canvas |
 | **HEAD 可用且 `Content-Length` 準確**；Range 不支援（回 200 全檔） | 換圖偵測靠 HEAD 掃描比對 `src_bytes`，不必全量重抓（D14）|
 | 圖檔**不存在時回 HTTP 200 + 0 bytes** | 不是 404。管線不能只看 status |
-| 官方原圖中位 **1.5 MB**、最大 18 MB、`?c=` 無縮圖參數 | 單頁 20 張約 68 MB → 必須鏡像（D10） |
+| 官方原圖中位 **1.5 MB**、最大 18 MB（2026-08）→ **88 MB**（2026-12，10368×7776 PNG）、`?c=` 無縮圖參數 | 單頁 20 張約 68 MB → 必須鏡像（D10） |
 | `info.fda.gov.tw` TLS 握手失敗 | 逐藥深連結無法驗證 → 不做 |
 | GitHub runner 抓 **≥ 36 MB 的大圖反覆在 10–36 MB 處斷線**（`IncompleteRead`，2026-11-23／11-30），本機完整 | 不是暫時性失敗，重試與續傳都無效 → D41 延後補抓（`--defer-large`），本機補抓步驟寫在待補 issue 內文 |
+| 圖片下載上限 `MAX_DOWNLOAD_BYTES`＝**128 MiB**（v1.15，原 64 MiB）；**超限優先於延後** | 超過上限的圖不會被延後、整批中止。2026-12 的 88 MB 原圖就是卡在這裡，不是 D41 的斷線問題 |
 
 ## D41 延後圖：「哪些 null 可以發布」只有一個定義
 
