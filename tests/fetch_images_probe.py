@@ -65,7 +65,7 @@ GET_HITS: dict[str, int] = {}
 # `/flip/<名稱>`：行為由 FLIP 全域決定（'trunc' 或 'ok'），用來模擬「延後 → 補抓成功」
 FLIP = {"mode": "trunc"}
 SLOW_S = 1.0
-BIG = 8 * 1024 * 1024
+BIG = 4 * 1024 * 1024   # v1.16 延後門檻（寫死，不取自受測程式）
 
 
 def _seq_parts(path: str):
@@ -403,7 +403,7 @@ def main() -> int:
                         ("slow-slow-slow", "Timeout")):
         _f, got, err, dfr = run_process(seq(BIG, plan, f"a-{plan}"))
         check(dfr is not None and err is None and got is None,
-              f"C27a: {label}×3、8 MiB 應延後（err={err}）")
+              f"C27a: {label}×3、4 MiB 應延後（err={err}）")
         if dfr:
             check(len(dfr["attempts"]) == FI.RETRIES and all(a["kind"] == "interrupt" for a in dfr["attempts"]),
                   f"C27a: {label} 的逐次紀錄不完整：{dfr['attempts']}")
@@ -417,9 +417,9 @@ def main() -> int:
 
     # C27b：精確邊界
     _f, _g, err, dfr = run_process(seq(BIG - 1, "trunc-trunc-trunc", "b-under"))
-    check(dfr is None and err and "小於延後門檻" in err, f"C27b: 8,388,607 bytes 應中止（{err}）")
+    check(dfr is None and err and "小於延後門檻" in err, f"C27b: 4,194,303 bytes 應中止（{err}）")
     _f, _g, err, dfr = run_process(seq(BIG, "trunc-trunc-trunc", "b-eq"))
-    check(dfr is not None, "C27b: 剛好 8,388,608 bytes 應延後")
+    check(dfr is not None, "C27b: 剛好 4,194,304 bytes 應延後")
     _f, _g, err, dfr = run_process(seq(FI.MAX_DOWNLOAD_BYTES + 1, "trunc-trunc-trunc", "b-over"))
     check(dfr is None and err and "超出上限" in err, f"C27b: HEAD > 128 MiB 即使三次皆中斷也應中止（{err}）")
     # C27h（v1.15）：上限 128 MiB；2026-12-14 實況 88,008,460 bytes 三次皆中斷 → 延後而非超限中止
@@ -428,6 +428,11 @@ def main() -> int:
     check(dfr is not None and err is None, f"C27h: 88,008,460 bytes 三次皆中斷應延後（{err}）")
     _f, _g, err, dfr = run_process(seq(FI.MAX_DOWNLOAD_BYTES, "trunc-trunc-trunc", "h-eq"))
     check(dfr is not None and err is None, f"C27h: 剛好 128 MiB 應延後（{err}）")
+    # C27i（v1.16）：延後門檻 4 MiB；2026-12-15 實況 7,302,189／8,140,708 bytes 三次皆中斷 → 延後
+    check(FI.DEFER_MIN_BYTES == 4 * 1024 * 1024, f"C27i: DEFER_MIN_BYTES 應為 4 MiB（{FI.DEFER_MIN_BYTES}）")
+    for n in (7_302_189, 8_140_708):
+        _f, _g, err, dfr = run_process(seq(n, "trunc-trunc-trunc", f"i-{n}"))
+        check(dfr is not None and err is None, f"C27i: {n:,} bytes 三次皆中斷應延後（{err}）")
 
     # C27c：HEAD 問不出長度
     for length in ("nohead", "nolen"):
@@ -443,7 +448,7 @@ def main() -> int:
     # 只從 process() 測的話，classify 被改成「只看最後一次」也不會轉紅——變異 M1 存活過）
     I = {"kind": "interrupt", "error": "x", "bytes_read": 1, "elapsed_s": 0.1}
     F = {"kind": "fatal", "error": "HTTP 500", "bytes_read": 0, "elapsed_s": 0.1}
-    check(FI.classify([I, I, I], BIG, True) is None, "C27d': 三次皆中斷＋8 MiB＋旗標應可延後")
+    check(FI.classify([I, I, I], BIG, True) is None, "C27d': 三次皆中斷＋4 MiB＋旗標應可延後")
     for hist in ([F, F, I], [I, F, I], [F, I, I], [I, I, F]):
         check(FI.classify(hist, BIG, True) is not None,
               f"C27d': 混合歷程 {[h['kind'] for h in hist]} 在 HEAD 合法時仍須不可延後")

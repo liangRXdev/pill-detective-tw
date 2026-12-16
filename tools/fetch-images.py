@@ -22,7 +22,7 @@
 **唯一例外：D41 大圖延後（v1.14）**。GitHub runner 抓 TFDA 36–41 MB 的原圖已觀察到
 反覆在中途被切斷（不支援 Range，重試與續傳都無效），那不是暫時性失敗。
 只有帶 `--defer-large`（只有 workflow 帶）、**三次嘗試每一次**都是連線中斷類、
-且 HEAD 長度落在 [8 MiB, 128 MiB] 的圖，才標為 `deferred: true` 延後，其餘照常發布。
+且 HEAD 長度落在 [4 MiB, 128 MiB] 的圖，才標為 `deferred: true` 延後，其餘照常發布。
 任何一次出現 HTTP 非 200／0 bytes／超限／解碼失敗，照舊整批中止（裁決順序見 `classify()`）。
 整份 manifest 的延後數 > 20 也中止——大量延後代表來源異常，不是幾張大圖。
 
@@ -77,7 +77,7 @@ MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024    # D9 下載大小上限（v1.15：64�
 UA = "pill-detective-tw/1.0 (+https://github.com/liangRXdev)"
 
 # D41：大圖延後補抓
-DEFER_MIN_BYTES = 8 * 1024 * 1024          # 8 MiB = 8,388,608 bytes（使用者裁決 Q1）
+DEFER_MIN_BYTES = 4 * 1024 * 1024          # 4 MiB = 4,194,304 bytes（v1.16：8→4 MiB，2026-12 已見 7.3 MB 圖斷線）
 DEFER_MAX = 20                             # 整份 manifest 的延後上限（使用者裁決 Q2）
 CHUNK = 64 * 1024
 
@@ -233,7 +233,7 @@ def classify(attempts: list[dict], head_len: int | None, defer_large: bool) -> s
     順序就是規格的優先順序，先命中者決定：
       1. 任一次嘗試出現不可延後的失敗（HTTP 非 200、0 bytes、超限、其他）
       2. HEAD 長度 > 128 MiB（超限優先於延後）
-      3. HEAD 問不出長度、或 < 8 MiB
+      3. HEAD 問不出長度、或 < 4 MiB
       4. 未帶 --defer-large
       5. 三次皆連線中斷類 → 延後
 
