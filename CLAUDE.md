@@ -73,6 +73,7 @@ grep -o "C[0-9][0-9]*" .ai-review/plan.md | sort -u -V | tail -5
 | `info.fda.gov.tw` TLS 握手失敗 | 逐藥深連結無法驗證 → 不做 |
 | GitHub runner 抓 **≥ 36 MB 的大圖反覆在 10–36 MB 處斷線**（`IncompleteRead`，2026-11-23／11-30），本機完整 | 不是暫時性失敗，重試與續傳都無效 → D41 延後補抓（`--defer-large`），本機補抓步驟寫在待補 issue 內文 |
 | runner 抓 TFDA 圖**每條連線約 150 秒、讀到 3.6–7.9 MB 就斷**，與檔案大小無關（2026-12-15，7.3–88 MB 七張皆然） | D41 延後門檻 `DEFER_MIN_BYTES` 降為 **4 MiB**（v1.16，原 8 MiB）；7–8 MB 的圖原本被判「小圖中斷＝來源壞」而整批中止 |
+| `requests` 的 `timeout=60` 是**閒置**逾時，資料持續滴入就永不觸發：2026-12-15 單次嘗試拖了 **1,932.8 秒** | v1.17 加 `TOTAL_TIMEOUT`＝**600 秒**（`TotalTimeout` 繼承 `Timeout`，歸 D41 連線中斷類、不另開延後條件）。代價是 88 MB 原圖在 runner 幾乎必定延後 |
 | 圖片下載上限 `MAX_DOWNLOAD_BYTES`＝**128 MiB**（v1.15，原 64 MiB）；**超限優先於延後** | 超過上限的圖不會被延後、整批中止。2026-12 的 88 MB 原圖就是卡在這裡，不是 D41 的斷線問題 |
 
 ## D41 延後圖：「哪些 null 可以發布」只有一個定義

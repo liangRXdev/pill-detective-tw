@@ -25,6 +25,7 @@
 且 HEAD 長度落在 [4 MiB, 128 MiB] 的圖，才標為 `deferred: true` 延後，其餘照常發布。
 任何一次出現 HTTP 非 200／0 bytes／超限／解碼失敗，照舊整批中止（裁決順序見 `classify()`）。
 整份 manifest 的延後數 > 20 也中止——大量延後代表來源異常，不是幾張大圖。
+單次嘗試超過 `TOTAL_TIMEOUT`（600 秒，v1.17）以 `TotalTimeout`（`Timeout` 子類）中止，屬連線中斷類，不另開延後條件。
 
 **零位元組必須視為失敗**：來源對不存在的圖回 HTTP 200 + 0 bytes，不是 404。
 只看 status code 會把空回應當成成功，寫出一個 0 byte 的檔案。
@@ -71,7 +72,13 @@ EXCEPTIONS = ROOT / "data" / "image-exceptions.json"
 MAX_EDGE = 640
 WEBP_QUALITY = 78
 RETRIES = 3
-TIMEOUT = 60
+TIMEOUT = 60                              # requests 的逾時是「單次讀取的閒置時間」，不是整次下載的總時長
+# 單次嘗試的總時長上限（v1.17）。`TIMEOUT` 只在連線**完全靜止**時觸發，資料只要還在滴就永遠不逾時：
+# 2026-12-15 有一次嘗試拖了 1,932.8 秒，整個 run 從 14 分變 44 分。
+# 600 秒＝實測一般斷線（141–294 秒）的約 2 倍。代價是 88 MB 原圖在 runner 上幾乎必定延後
+# （12-16 曾連 878.6 秒讀到 84/88.9 MB），由 D41.5 本機補抓吸收。
+# 只在 chunk 之間檢查：讀取若中途靜止，仍受 `TIMEOUT` 約束，故單次最壞約 TOTAL_TIMEOUT + TIMEOUT。
+TOTAL_TIMEOUT = 600
 BUDGET_BYTES = 200 * 1024 * 1024          # D9，與 verify-data 同值
 MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024    # D9 下載大小上限（v1.15：64→128 MiB，2026-12 已見 88 MB 原圖）
 UA = "pill-detective-tw/1.0 (+https://github.com/liangRXdev)"
@@ -124,6 +131,16 @@ def head_length(url: str) -> int | None:
 # D41.1：連線中斷類。只有這三種可能被延後，其餘一律是不可延後的失敗。
 # `ChunkedEncodingError` 包住 urllib3 的 `IncompleteRead`（2026-11 實測的那一種）；
 # 讀取途中的逾時，requests 會包成 `ConnectionError`，連線階段的逾時則是 `Timeout`。
+class TotalTimeout(requests.exceptions.Timeout):
+    """
+    單次嘗試超過 `TOTAL_TIMEOUT`。
+
+    刻意繼承 `requests.exceptions.Timeout`：D41.1 的連線中斷類本來就含 `Timeout`，
+    超時中止屬於同一型態（連線撐不久），**不另開一條延後規則**——
+    延後與否仍完全由 `classify()` 依 HEAD 長度與三次歷程裁決。
+    """
+
+
 INTERRUPT_TYPES = (
     requests.exceptions.ChunkedEncodingError,
     requests.exceptions.ConnectionError,
@@ -195,6 +212,8 @@ def _attempt(url: str) -> tuple[bytes | None, dict | None]:
             buf = io.BytesIO()
             for chunk in r.iter_content(CHUNK):
                 got += len(chunk)
+                if time.monotonic() - t0 > TOTAL_TIMEOUT:
+                    raise TotalTimeout(f"超過單次總時長上限 {TOTAL_TIMEOUT} 秒")
                 if got > MAX_DOWNLOAD_BYTES:
                     return None, {"kind": "fatal", "error": f"回應超過 {MAX_DOWNLOAD_BYTES} bytes 上限",
                                   "bytes_read": got, "elapsed_s": time.monotonic() - t0}
