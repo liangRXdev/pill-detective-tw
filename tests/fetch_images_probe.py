@@ -28,6 +28,7 @@ import threading
 import time
 from pathlib import Path
 
+import requests
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -61,10 +62,13 @@ GET_HITS: dict[str, int] = {}
 #     trunc 宣告長度後只送 1,000 bytes 就斷線 → IncompleteRead（ChunkedEncodingError，2026-11 實測型態）
 #     drop  不回應直接斷線 → ConnectionError（連線未建立）
 #     slow  睡過 FI.TIMEOUT → Timeout
+#     drip  資料持續滴入（間隔遠小於 FI.TIMEOUT）DRIP_S 秒後才斷 → 只有總時長上限擋得住（C27j）
 #     500／zero／corrupt／ok
 # `/flip/<名稱>`：行為由 FLIP 全域決定（'trunc' 或 'ok'），用來模擬「延後 → 補抓成功」
 FLIP = {"mode": "trunc"}
 SLOW_S = 1.0
+DRIP_S = 1.5        # drip 端點的總持續秒數
+DRIP_GAP = 0.05     # 每塊間隔；遠小於 C27 區段的 FI.TIMEOUT（0.4）→ 閒置逾時永遠不觸發
 BIG = 4 * 1024 * 1024   # v1.16 延後門檻（寫死，不取自受測程式）
 
 
@@ -108,6 +112,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True          # 什麼都不送就斷線
         elif kind == "slow":
             time.sleep(SLOW_S)
+            self.close_connection = True
+        elif kind == "drip":
+            # 宣告長度大於實際送出量；每塊恰為 FI.CHUNK，讓 iter_content 每塊都交得出來
+            self.send_response(200)
+            self.send_header("Content-Length", str(max(declared, 2000)))
+            self.end_headers()
+            t_end = time.monotonic() + DRIP_S
+            try:
+                while time.monotonic() < t_end:
+                    self.wfile.write(b"\0" * FI.CHUNK)
+                    self.wfile.flush()
+                    time.sleep(DRIP_GAP)
+            except (BrokenPipeError, ConnectionResetError):
+                pass                              # 客戶端依總時長上限主動中止
             self.close_connection = True
         elif kind == "500":
             self.send_response(500)
@@ -433,6 +451,38 @@ def main() -> int:
     for n in (7_302_189, 8_140_708):
         _f, _g, err, dfr = run_process(seq(n, "trunc-trunc-trunc", f"i-{n}"))
         check(dfr is not None and err is None, f"C27i: {n:,} bytes 三次皆中斷應延後（{err}）")
+
+    # C27j（v1.17）：單次總時長上限。2026-12-15 實況：資料持續滴入、單次拖 1,932.8 秒，
+    # requests 的 timeout（閒置逾時）從未觸發。
+    check(FI.TOTAL_TIMEOUT == 600, f"C27j: TOTAL_TIMEOUT 應為 600 秒（{FI.TOTAL_TIMEOUT}）")
+    check(issubclass(FI.TotalTimeout, requests.exceptions.Timeout),
+          "C27j: TotalTimeout 必須是 requests Timeout 的子類（D41.1 連線中斷類），不得另開延後規則")
+    saved_total = FI.TOTAL_TIMEOUT
+    try:
+        # 對照組：無總時長上限 → 每次都撐到伺服器 DRIP_S 後斷線。證明 drip 端點確實能讓閒置逾時失效，
+        # 否則下面的斷言可能只是被 FI.TIMEOUT 擋下而誤以為上限生效。
+        FI.TOTAL_TIMEOUT = 3600
+        _f, _g, err, dfr = run_process(seq(BIG, "drip-drip-drip", "j-ctrl"))
+        ctrl = dfr and dfr["attempts"]
+        check(bool(ctrl) and all(a["elapsed_s"] >= DRIP_S * 0.9 for a in ctrl),
+              f"C27j 對照組: 無上限時每次應撐滿 {DRIP_S} 秒（{ctrl}）")
+
+        FI.TOTAL_TIMEOUT = 0.3
+        _f, _g, err, dfr = run_process(seq(BIG, "drip-drip-drip", "j-cut"))
+        att = dfr and dfr["attempts"]
+        check(dfr is not None and err is None, f"C27j: 4 MiB 三次皆超時應延後（{err}）")
+        check(bool(att) and len(att) == FI.RETRIES
+              and all(a["kind"] == "interrupt" and "總時長" in a["error"] for a in att),
+              f"C27j: 逐次紀錄應為總時長中斷（{att}）")
+        check(bool(att) and all(a["elapsed_s"] < DRIP_S * 0.8 for a in att),
+              f"C27j: 應在上限附近中止，不得撐到伺服器斷線（{att}）")
+        check(bool(att) and all(isinstance(a["bytes_read"], int) and a["bytes_read"] > 0 for a in att),
+              f"C27j: 已讀 bytes 應為實際收到的量（{att}）")
+        # 超時不放寬延後條件：< 4 MiB 照舊中止
+        _f, _g, err, dfr = run_process(seq(BIG - 1, "drip-drip-drip", "j-small"))
+        check(dfr is None and err and "小於延後門檻" in err, f"C27j: 4,194,303 bytes 超時應中止（{err}）")
+    finally:
+        FI.TOTAL_TIMEOUT = saved_total
 
     # C27c：HEAD 問不出長度
     for length in ("nohead", "nolen"):
