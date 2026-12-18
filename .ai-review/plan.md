@@ -1,6 +1,6 @@
-# 藥丸偵探 Pill Detective TW — 台灣藥品外觀搜尋　規劃文件 v1.17
+# 藥丸偵探 Pill Detective TW — 台灣藥品外觀搜尋　規劃文件 v1.18
 
-- 修訂時間：2026-12-18（最新 v1.17 為單次下載總時長上限 600 秒；v1.16 為延後門檻 8→4 MiB；v1.15 為圖片下載上限 64→128 MiB；v1.14 為大圖延後補抓（D41）；v1.2 依 `plan-verdict-2.md`，v1.3–v1.11 為實作階段裁決，v1.12 為 2026-10 覆審修正，v1.13 為 H1 刻字連寫（D40）。修訂紀錄見 §14）
+- 修訂時間：2026-12-18（最新 v1.18 為週更圖片並行數 8→4；v1.17 為單次下載總時長上限 600 秒；v1.16 為延後門檻 8→4 MiB；v1.15 為圖片下載上限 64→128 MiB；v1.14 為大圖延後補抓（D41）；v1.2 依 `plan-verdict-2.md`，v1.3–v1.11 為實作階段裁決，v1.12 為 2026-10 覆審修正，v1.13 為 H1 刻字連寫（D40）。修訂紀錄見 §14）
 - repo：https://github.com/liangRXdev/pill-detective-tw （GitHub Pages 靜態站）
 - 資料源：衛生福利部食品藥物管理署 Open Data「藥品外觀資料集」（opendata infoId=42）
 - 姊妹專案：`TFDA-drug-id-quiz`（藥品辨識王，同一資料源，已上線）
@@ -771,6 +771,7 @@ touch target ≥ 44 × 44 px；**只有搜尋列 sticky，條件面板隨頁捲�
 | **C28** | **延後上限（D41.2）**<br>（a）整份 manifest 20 張延後＋其餘完整鏡像 → fetch-images 與 `--publish` 皆成功，逐圖核對狀態符合階段 C（**完整發布成功對照**）<br>（b）21 張 → fetch-images 中止且 manifest 未回寫<br>（c）「前幾週沿用 15 張＋本次新延後 6 張」→ 中止（證明以整份計算）<br>（d）手改 staging 塞入 21 張 `deferred`、其餘守門全部合法 → `--publish` 拒絕，**拒絕訊息指明超限**，staging 仍在、正式 `appearance.json` 位元組不變 |
 | **C29** | **狀態契約與 provenance（D41.3、D41.4）**<br>（a）合法延後圖在「檔案不存在」「殘留舊檔」兩種情境，verify 與 `contractErrors()` 皆通過<br>（b）**以同一合法案例為基底，各只改一處，verify 皆須拒絕**（其中 `deferred: false`、`deferred: true` 配合法 sha256、延後圖 `src_bytes` 非 null 三項，`contractErrors()` 也須拒絕；前端契約刻意不驗非延後圖的 sha256，以免單張壞圖讓全站 fail-closed）：`file` 命名空間錯誤；`src` 換成相鄰記錄的 src；來源圖順序調換；來源圖數量少一張；`src_bytes` 非 null；`deferred: false`；`deferred: true` 配合法 sha256；缺 `deferred` 卻 sha256 為 null（階段 C）<br>（c）混合資料中，非延後圖的缺檔與 hash 不符**仍須拒絕**<br>（d）**正向對照**：D23 階段 B 的合法資料（無 `src_bytes`、無 `deferred`）通過 `contractErrors()`；一般階段 C 的合法資料通過<br>（e）**生命週期**：同一圖「延後 → 下週再延後（位元組與上週相同）→ 補抓成功（移除 `deferred`、填入實算 sha256 與 `src_bytes`）→ 來源未變再跑一次（位元組相同）」<br>（f）`image-exceptions.json` 位元組不變（沿用 C13e） |
 | **C30** | **通知（D41.6）**<br>（a）issue 列出的 `id＋src` 集合**完全等於**剛 push 的 `appearance.json` 中 `deferred: true` 的集合（不多不少）<br>（b）量測值等於注入的已知值（不得為固定 0）<br>（c）有開著的 issue → 更新同一個，不新建；重跑兩次仍只有一個<br>（d）只有已關閉的舊 issue → 建新的，不重開<br>（e）deferred 清空且有開著的 issue → 關閉，留言分列「已補齊」「來源已移除」與「仍無完整鏡像」（圖還在但無合法 sha256；不得併入前兩類）<br>（f）資料 push 失敗 → 待補 issue 不被更新或關閉<br>（g）push 成功但通知 API 失敗 → workflow 紅燈，失敗 issue 文案為「資料已發布」版本，**不含**「維持上一版」<br>（h）C18 權限掃描仍涵蓋 `issues: write`（輔助，不能代替 a–g） |
+| **C31** | **週更圖片並行數（v1.18）**：`update-data.yml` 剝除註解後恰有一處呼叫 `fetch-images.py`，且帶 `--workers 4`；`fetch-images.py` 的 `--workers` 預設值維持 8 |
 
 ### D 組 — 回歸 fixtures
 
@@ -881,6 +882,20 @@ CLAUDE.md / README.md / LICENSE / .gitignore / package.json
 ---
 
 ## 14. 修訂紀錄
+
+### v1.17 → v1.18（週更圖片並行數 8 → 4，2026-12-18）
+
+起因：runner 對 TFDA 圖檔主機的連線多在約 150 秒、3.6–7.9 MB 處被切斷（v1.16）。週更以預設 `--workers 8` 執行，同時最多 8 條大檔連線打同一台主機。
+
+- **假設（未驗證）**：主機端依同一來源的並行連線數節流或切線。反證也存在：12-15 斷點集中且與大小無關，較像單一連線的時間上限
+- 對照：LCCtaiwan/TFDA-pill-identification 用 `--concurrency 4`，且同一筆藥的多張圖依序下載
+
+**決策（使用者裁決，範圍 2–4，取 4）**：只在 `update-data.yml` 帶 `--workers 4`；`--workers` 預設值維持 8（`--freshness` 的全量 HEAD 掃描約 7,000 次請求、bootstrap 另有自己的輸入）。
+
+- 取 4 不取 2：每張大圖最壞約 3 × 660 秒（v1.17）；12-15 的 7 張中斷圖在 4 條線約 2 輪 ≈ 70 分、2 條線約 4 輪 ≈ 130 分。2 條線的時間成本較高，而假設尚未成立
+- 日誌「需處理」行加印並行數，供前後比較
+- **評估方式**：下一次有新大圖的週更，比較連線中斷的比例與斷點（已讀 bytes／秒數）。若型態不變（仍約 150 秒斷），代表並行數不是主因，可考慮改回 8
+- 驗收：新增 C31
 
 ### v1.16 → v1.17（單次下載總時長上限 600 秒，2026-12-18）
 

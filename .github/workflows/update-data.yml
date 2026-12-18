@@ -57,8 +57,11 @@ jobs:
       #    `--defer-large` 只讓「≥ 4 MiB（v1.16，原 8 MiB）且三次皆連線中斷」的圖標為 deferred 延後，
       #    其餘照常發布；任何其他失敗型態照舊中止，整份延後 > 20 張也中止。
       #    量測報告寫到 RUNNER_TEMP（不進 repo），給下面的通知步驟用。
+      #    `--workers 4`（v1.18，預設 8）：減少同時打 TFDA 圖檔主機的大檔連線數。
+      #    「並行數導致切線」是**未驗證的假設**；只改週更、不改預設值（季度 HEAD 掃描與 bootstrap 不受影響）。
+      #    最壞情況：每張大圖 3 次 × 約 660 秒；4 條線時 7 張中斷圖約 2 輪 ≈ 70 分，仍在 job timeout 內。
       - name: 鏡像圖片
-        run: uv run tools/fetch-images.py --defer-large --report "$RUNNER_TEMP/deferred-report.json"
+        run: uv run tools/fetch-images.py --defer-large --report "$RUNNER_TEMP/deferred-report.json" --workers 4
 
       # ③ 完整性與 provenance（D12.1 三條）
       - name: 驗證產物

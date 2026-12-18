@@ -481,7 +481,7 @@ def main() -> int:
     todo = [g for g in all_imgs if needs_fetch(g, args.verify_all)]
     if args.limit:
         todo = todo[: args.limit]
-    log(f"圖片 {len(all_imgs):,} 張，需處理 {len(todo):,} 張（已完成 {len(all_imgs) - len(todo):,}）")
+    log(f"圖片 {len(all_imgs):,} 張，需處理 {len(todo):,} 張（已完成 {len(all_imgs) - len(todo):,}），並行 {args.workers}")
 
     recovered = probe_exceptions() if args.verify_all else []
     for r in recovered:
