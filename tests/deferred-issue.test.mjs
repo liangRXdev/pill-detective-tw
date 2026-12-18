@@ -173,6 +173,16 @@ test('C30f／g workflow：通知只在提交成功後跑；失敗文案依提交
   assert.match(y, /fetch-images\.py --defer-large --report/, 'workflow 未帶 --defer-large');
 });
 
+test('C31（v1.18）：週更鏡像以 --workers 4 執行，且只有週更改、預設值不動', () => {
+  const strip = (t) => t.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  const y = strip(fs.readFileSync(path.join(ROOT, '.github/workflows/update-data.yml'), 'utf8'));
+  const runs = y.split('\n').filter((l) => /fetch-images\.py/.test(l));
+  assert.equal(runs.length, 1, `C31: 週更應恰有一處呼叫 fetch-images.py（${runs.length}）`);
+  assert.match(runs[0], /--workers 4(\s|$)/, `C31: 週更未帶 --workers 4：${runs[0]}`);
+  const py = fs.readFileSync(path.join(ROOT, 'tools/fetch-images.py'), 'utf8');
+  assert.match(py, /add_argument\("--workers", type=int, default=8\)/, 'C31: --workers 預設值應維持 8（季度 HEAD 掃描用）');
+});
+
 test('deferredSet 只收 deferred === true（不收 sha256 為 null 但沒有標記的）', () => {
   const a = app([{ id: 'A', imgs: [dfr(0, 'a'), { file: 'img/k-1.webp', src: SRC('b'), sha256: null }] }]);
   assert.deepEqual(deferredSet(a).map((x) => x.src), [SRC('a')]);
