@@ -37,6 +37,11 @@ jobs:
         with:
           node-version: '22'
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9  # v7
+        with:
+          # 相依宣告在 PEP 723 檔頭（無 requirements／uv.lock），預設 glob 什麼都比對不到 → annotation 警告
+          cache-dependency-glob: |
+            tools/fetch-images.py
+            tests/fetch_images_probe.py
 
       # ① 抓來源並守門 → 寫出 staging（尚未發布）
       #    allow_any_delta 走 env 而非內插（C25）；只有字面 'true' 才放行（C25c）
@@ -114,7 +119,7 @@ jobs:
       # 這一步失敗時，資料其實已經發布了；下面的失敗步驟會改用「資料已發布」的文案。
       - name: 同步待補通知
         id: notify
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7.1.0
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd  # v8.0.0（Node 24；v7 為 Node 20 已棄用）
         with:
           script: |
             const { pathToFileURL } = require('url');
@@ -133,7 +138,7 @@ jobs:
       # 提交步驟沒成功時，才是真正的「維持上一版」；這種情況**不得**動待補 issue。
       - name: 失敗時開 issue
         if: failure()
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7.1.0
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd  # v8.0.0（Node 24；v7 為 Node 20 已棄用）
         env:
           COMMIT_OUTCOME: ${{ steps.commit.outcome }}
         with:

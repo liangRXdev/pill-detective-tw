@@ -176,7 +176,8 @@ test('C30f／g workflow：通知只在提交成功後跑；失敗文案依提交
 test('C31（v1.18）：週更鏡像以 --workers 4 執行，且只有週更改、預設值不動', () => {
   const strip = (t) => t.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
   const y = strip(fs.readFileSync(path.join(ROOT, '.github/workflows/update-data.yml'), 'utf8'));
-  const runs = y.split('\n').filter((l) => /fetch-images\.py/.test(l));
+  // 只認 `uv run` 呼叫：v1.19 起 setup-uv 的 cache-dependency-glob 也列出這個檔名
+  const runs = y.split('\n').filter((l) => /uv run\s+tools\/fetch-images\.py/.test(l));
   assert.equal(runs.length, 1, `C31: 週更應恰有一處呼叫 fetch-images.py（${runs.length}）`);
   assert.match(runs[0], /--workers 4(\s|$)/, `C31: 週更未帶 --workers 4：${runs[0]}`);
   const py = fs.readFileSync(path.join(ROOT, 'tools/fetch-images.py'), 'utf8');

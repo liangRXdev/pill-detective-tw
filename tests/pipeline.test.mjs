@@ -897,6 +897,41 @@ test('C19 workflow 的 action 一律 pin 到完整 commit SHA，不得用可移�
   assert.deepEqual(offenders, [], `C19: 未 pin SHA 的 action：\n  ${offenders.join('\n  ')}`);
 });
 
+test('C32 setup-uv 的 cache-dependency-glob 指向實際存在的 PEP 723 相依宣告', () => {
+  // 相依寫在 fetch-images.py／fetch_images_probe.py 的 `# /// script` 檔頭，repo 沒有 requirements 或 uv.lock。
+  // 不指定 glob 時 setup-uv 的預設樣式什麼都比對不到 → 每次 run 一則 annotation 警告、快取永不失效。
+  // 檔案改名或搬走時，glob 會靜靜地退回「比對不到」，所以這裡驗的是**檔案存在且真的是相依來源**。
+  let total = 0;
+  const problems = [];
+  for (const { file, lines } of workflows()) {
+    lines.forEach((l, i) => {
+      if (!/^\s*-?\s*uses:\s*astral-sh\/setup-uv@/.test(l)) return;
+      total++;
+      const item = l.search(/\S/);
+      const body = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        const t = lines[j];
+        if (t.trim() === '') continue;
+        if (t.search(/\S/) <= item) break;   // 下一個步驟或區塊
+        body.push(t);
+      }
+      const k = body.findIndex((t) => /^\s*cache-dependency-glob:\s*\|\s*$/.test(t));
+      if (k < 0) { problems.push(`${file}:${i + 1} 缺 cache-dependency-glob`); return; }
+      const ind = body[k].search(/\S/);
+      const globs = [];
+      for (let j = k + 1; j < body.length && body[j].search(/\S/) > ind; j++) globs.push(body[j].trim());
+      if (globs.length === 0) problems.push(`${file}:${i + 1} cache-dependency-glob 是空的`);
+      for (const g of globs) {
+        const fp = path.join(ROOT, g);
+        if (!fs.existsSync(fp)) { problems.push(`${file}:${i + 1} ${g} 不存在`); continue; }
+        if (!/^# \/\/\/ script$/m.test(fs.readFileSync(fp, 'utf8'))) problems.push(`${file}:${i + 1} ${g} 沒有 PEP 723 檔頭`);
+      }
+    });
+  }
+  assert.ok(total >= 4, `C32: 只掃到 ${total} 個 setup-uv —— 掃描已失效`);
+  assert.deepEqual(problems, [], `C32:\n  ${problems.join('\n  ')}`);
+});
+
 // ── C20 oracle 獨立性（D13 ＋ plan-imprint-variant.md C20）───────────
 //
 // **在此之前，「oracle 不 import search.js」只寫在註解裡，沒有任何測試在守。**
