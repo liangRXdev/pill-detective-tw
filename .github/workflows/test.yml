@@ -34,6 +34,11 @@ jobs:
       # 那組**缺 uv 是直接紅、不 skip**——所以這一步不可省，
       # 否則整組圖片管線驗收會在 CI 上以失敗而非「跳過」的形式現形。
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9  # v7
+        with:
+          # 相依宣告在 PEP 723 檔頭（無 requirements／uv.lock），預設 glob 什麼都比對不到 → annotation 警告
+          cache-dependency-glob: |
+            tools/fetch-images.py
+            tests/fetch_images_probe.py
 
       # 無 npm 相依（package.json 沒有 dependencies，測試跑 node --test），故不需 npm ci。
       - name: 跑測試

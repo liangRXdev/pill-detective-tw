@@ -39,6 +39,11 @@ jobs:
         with:
           node-version: '22'
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9  # v7
+        with:
+          # 相依宣告在 PEP 723 檔頭（無 requirements／uv.lock），預設 glob 什麼都比對不到 → annotation 警告
+          cache-dependency-glob: |
+            tools/fetch-images.py
+            tests/fetch_images_probe.py
 
       - name: 設定 git
         run: |
